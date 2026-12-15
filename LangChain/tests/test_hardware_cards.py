@@ -14,6 +14,22 @@ from hardware_claw.tools.hardware_catalog import read_hardware_documents
 
 
 class HardwareCardsTests(unittest.TestCase):
+    def test_display_orientation_guidance_is_required_and_sources_are_readable(self):
+        catalog = KnowledgeCatalog()
+        docs = catalog.get('st7789_240x240_simulation')['profile']['documents']
+        guidance = next(d for d in docs['guidance'] if d['ref'] == 'guidance/st7789.md')
+        self.assertEqual(guidance['load'], 'essential')
+        result = read_documents(catalog, 'st7789_240x240_simulation', [
+            guidance['ref'],
+            'upstream/drivers/Adafruit-ST7735-Library/Adafruit_ST7789.cpp',
+            'upstream/wokwi-docs/docs/diagram-format.md'], 60000)
+        self.assertTrue(result['complete'])
+        text = result['documents'][0]['content']
+        self.assertIn('setRotation(2)', text)
+        self.assertIn('rotate: 0', text)
+        self.assertIn('240×320', text)
+        self.assertIn('framebuffer', text)
+
     def test_all_cards_and_links_and_registry_definitions(self):
         catalog = KnowledgeCatalog()
         index = json.loads((ROOT / 'catalog.json').read_text('utf8'))
@@ -81,6 +97,35 @@ class HardwareCardsTests(unittest.TestCase):
             with self.assertRaises(CatalogError) as caught:
                 KnowledgeCatalog(target)._bytes('upstream/wokwi-docs/docs/parts/wokwi-dht22.md', prefixes=('upstream/',))
             self.assertEqual(caught.exception.code, 'SOURCE_CHANGED')
+
+    def test_hc_sr04_control_has_independent_automation_evidence(self):
+        from hardware_claw.catalog.bundles import read_hardware_bundle
+        item = read_hardware_bundle(KnowledgeCatalog(), ['hc_sr04'])['hardware'][0]
+        setting, = item['simulation']['adjustable_inputs']
+        self.assertEqual(setting['initial_attribute'], 'distance')
+        self.assertEqual(setting['default'], 400)
+        self.assertEqual(setting['interactive']['range'], [2, 400])
+        self.assertEqual(setting['automation_control_status'], 'verified_on_wokwi_mcp')
+        control, = item['observation_controls']
+        self.assertEqual((control['name'], control['unit'], control['range']), ('distance', 'cm', [2, 400]))
+        self.assertNotEqual(control['source_ref'], setting['source_ref'])
+
+    def test_initial_and_manual_inputs_do_not_publish_automation_controls(self):
+        from hardware_claw.catalog.cards import to_profile
+        card = json.loads((ROOT / 'cards/hc_sr04.json').read_text('utf8'))
+        card['observation_controls'] = []
+        card['simulation']['adjustable_inputs'][0]['automation_control_status'] = 'unverified'
+        self.assertEqual(to_profile(KnowledgeCatalog(), card)['generation_profile']['controls'], [])
+
+    def test_runtime_controls_require_distinct_names_and_linked_simulation_sources(self):
+        from hardware_claw.catalog.cards import to_profile
+        card = json.loads((ROOT / 'cards/potentiometer.json').read_text('utf8'))
+        control, = card['observation_controls']
+        for bad in ([control, control], [control | {'source_ref': ''}],
+                    [control | {'source_ref': card['documents']['api'][0]['ref']}]):
+            with self.subTest(controls=bad), self.assertRaises(CatalogError) as caught:
+                to_profile(KnowledgeCatalog(), card | {'observation_controls': bad})
+            self.assertEqual(caught.exception.code, 'INVALID_CARD')
 
     def test_failed_card_validation_is_explicit(self):
         from hardware_claw.catalog.cards import to_profile

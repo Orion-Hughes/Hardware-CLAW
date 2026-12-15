@@ -70,9 +70,12 @@ def make_project_tools(project):
         Read hardware details first. board_id automatically creates mcu; components
         contains peripherals ONLY, never a second mcu or board. instance_id is the
         endpoint prefix, hardware_id is the catalog ID. Submit the full design.
-        Reject unsupported profiles, duplicate IDs, unknown pins and stale versions. dependencies
-        only contains registry dependencies; resolution=local_bundle drivers are omitted and
-        injected by the host. Changes invalidate prior file checks.
+        Fix reported I2C conflicts before generating firmware. Sharing SDA/SCL is
+        valid only with distinct addresses on that bus; keep firmware addresses
+        consistent with the saved wiring and the selected hardware profile.
+        For vscode, fix reported rail connections before generating firmware and
+        pass dependencies=[] to resolve pinned registry libraries from the hardware
+        snapshot. The host injects local bundles separately. Changes invalidate prior file checks.
         """
         if hasattr(design, "model_dump"):
             design = design.model_dump()

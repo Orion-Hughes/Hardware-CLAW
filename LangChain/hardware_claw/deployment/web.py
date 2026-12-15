@@ -30,7 +30,7 @@ async def preview_command(question, project):
                 f"{len(plan['images'])} 个镜像。\n\n"
                 + "\n".join("- " + item for item in plan["blockers"])
                 + f"\n\n记录：`{plan['plan_path']}`。\n\n未烧录、未打开串口，也未调用 LLM。"
-                "完整操作请点击顶部“固件烧录”，选择串口、核对实物并进行二次确认。")
+                "完整操作请点击顶部“固件烧录”，选择串口和目标配置，准备后点击“烧录”。")
     except (ProjectError, CatalogError) as exc:
         return (f"{exc.code}：{exc}\n\n未烧录。请点击顶部“固件烧录”，选择该工程并勾选"
                 "“准备前重新检查并编译”，再点击准备按钮。编译和预览不会写入开发板。")

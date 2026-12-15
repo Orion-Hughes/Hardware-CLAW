@@ -31,14 +31,12 @@ class PrepareRequest(BaseModel):
     version: StrictInt
     port: StrictStr | None = None
     board: StrictStr | None = None
-    hardware_reviewed: StrictBool = False
     rebuild: StrictBool = False
 
 
 class ExecuteRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
     plan_id: StrictStr
-    confirmation_text: StrictStr
 
 
 class FlashController:
@@ -210,20 +208,18 @@ class FlashController:
                     raise ProjectError("BUILD_FAILED", "编译未通过，请查看日志；未烧录。")
             job.update(phase="preparing", message="校验完整镜像并生成烧录预览")
             plan = await asyncio.to_thread(prepare_upload, project, args.version, port=args.port,
-                                          board=args.board, hardware_reviewed=args.hardware_reviewed)
+                                          board=args.board)
             session["plan"] = {"project_id": args.project_id, "id": plan["plan_id"],
                                "confirmation": plan["confirmation"]}
             public = {key: value for key, value in plan.items()
                       if key not in {"confirmation", "confirmation_sha256", "tool", "command_preview"}}
-            job.update(result={"plan": public}, message="预览已就绪，尚未烧录" if plan["ready"] else "预览完成，仍有待确认项")
+            job.update(result={"plan": public}, message="固件已就绪，点击烧录即可写入" if plan["ready"] else "预览完成，请选择端口和目标配置后重新准备")
         return self.start_job(owner, "prepare", args.project_id, args.version, operation)
 
     def execute(self, owner, args):
         plan = self.session(owner).get("plan")
-        if args.confirmation_text != "确认烧录":
-            raise HTTPException(422, "请在二次确认框中输入“确认烧录”。")
         if not plan or plan["id"] != args.plan_id or not plan.get("confirmation"):
-            raise HTTPException(409, "当前页面没有匹配的可执行预览，请先完成准备与实物确认。")
+            raise HTTPException(409, "当前页面没有匹配的可执行预览，请先选择端口和目标配置并准备固件。")
         # Consume the UI authorization on task creation, never on mere GET requests.
         async def operation(job):
             project = await asyncio.to_thread(self.open_project, plan["project_id"])
@@ -233,7 +229,7 @@ class FlashController:
             job.update(version=report["version"], result=report)
             if report["status"] != "uploaded":
                 raise ProjectError("UPLOAD_FAILED", f"烧录结果：{report['status']}，请查看日志，不会自动重试。")
-            job["message"] = "烧录工具执行成功；硬件功能尚未验证"
+            job["message"] = "固件已写入并完成校验；已发送复位请求，请观察运行结果"
         job = self.start_job(owner, "execute", plan["project_id"], None, operation)
         self.session(owner)["plan"] = None
         return job
@@ -306,7 +302,7 @@ def create_router(controller):
         owner = session_key(request)
         session = controller.session(owner)
         return JSONResponse({"csrf": session["csrf"], "workspace": str(controller.workspace),
-                             "boards": [{"id": PROFILE["board"], "description": "N32R16V · 32MB OPI Flash · 16MB OPI PSRAM · 未实物验证"}],
+                             "boards": [{"id": PROFILE["board"], "description": "N32R16V · 32MB OPI Flash · 16MB OPI PSRAM · UART0"}],
                              "latest_job": session.get("latest_job")}, headers={"Cache-Control": "no-store"})
 
     @router.get(PREFIX + "/api/projects")

@@ -87,7 +87,9 @@ class ChatStoreTests(unittest.IsolatedAsyncioTestCase):
         opened = []
         def open_project(pid):
             opened.append(pid)
-            return SimpleNamespace(id=pid, get=lambda: {"version": 7})
+            return SimpleNamespace(id=pid, get=lambda: {"version": 7},
+                delivery=lambda: {"project_id": pid, "version": 7, "delivery_status": "incomplete",
+                                  "build": "not_run", "simulation": "not_run", "behavior": "not_run"})
         with patch.object(app, "chat_store", return_value=LocalChatStore(self.path)), patch.object(app.cl, "user_session", session), patch.object(app.cl, "Message", return_value=SimpleNamespace(send=AsyncMock(), to_dict=lambda: {})), patch.object(app.ProjectService, "open", side_effect=open_project):
             for tid in ("a", "b", "a"):
                 await app.resume({"id": tid})

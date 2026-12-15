@@ -28,7 +28,7 @@ async function api(path, body) {
 function busy(value) {
   state.busy = value;
   for (const id of ["project-search", "project-select", "port-select", "board-select", "rebuild",
-                    "hardware-reviewed", "risk-reviewed", "refresh-projects", "refresh-ports"]) $(id).disabled = value;
+                    "refresh-projects", "refresh-ports"]) $(id).disabled = value;
   $("cancel-button").disabled = !value || !state.job;
   updateButtons();
 }
@@ -41,7 +41,6 @@ function invalidate() {
   state.plan = null;
   $("preview").hidden = true;
   $("preview-empty").hidden = false;
-  if ($("confirm-dialog").open) $("confirm-dialog").close();
   updateButtons();
 }
 function options(select, items, placeholder, selected = "") {
@@ -106,11 +105,11 @@ function lines(parent, values) {
 function showPlan(plan) {
   state.plan = plan;
   $("preview-empty").hidden = true; $("preview").hidden = false;
-  $("plan-status").textContent = plan.ready ? "可确认烧录 · 尚未执行" : "预览完成 · 待确认";
+  $("plan-status").textContent = plan.ready ? "固件就绪 · 点击烧录" : "预览完成 · 待选择设备";
   $("plan-version").textContent = "版本 " + plan.version;
   const pairs = [["工程", plan.project_id], ["串口", plan.port?.device || "未选择"],
     ["目标", plan.profile.module || plan.profile.board],
-    ["Flash / PSRAM", plan.profile.flash_size + " / " + (plan.profile.psram_enabled ? "OPI PSRAM 已配置（未实测）" : "未启用 PSRAM")],
+    ["Flash / PSRAM", plan.profile.flash_size + " / " + (plan.profile.psram_enabled ? "16MB OPI PSRAM 配置" : "未启用 PSRAM")],
     ["有效期", new Date(plan.expires_at * 1000).toLocaleTimeString()]];
   $("plan-meta").replaceChildren(...pairs.flatMap(([key, value]) => {
     const term = document.createElement("dt"), def = document.createElement("dd");
@@ -127,7 +126,7 @@ function showPlan(plan) {
   lines($("plan-blockers"), plan.blockers || []); lines($("plan-warnings"), plan.warnings || []);
   $("plan-path").textContent = plan.plan_path;
   if (state.info?.id === plan.project_id) {
-    $("project-build-hint").textContent = "本次预览的检查、编译指纹及完整镜像已通过校验；仍须核对实物和目标设备。";
+    $("project-build-hint").textContent = "当前版本与完整镜像已通过校验并绑定所选设备；点击烧录即可执行。";
     $("project-badges").replaceChildren(...["版本 " + plan.version, "静态检查 pass", "编译 pass"].map((text) => {
       const el = document.createElement("span"); el.className = "badge"; el.textContent = text; return el;
     }));
@@ -151,7 +150,7 @@ function renderJob(job) {
     if (job.kind === "prepare" && job.result?.plan) showPlan(job.result.plan);
     else if (job.kind === "execute") {
       state.plan = null; updateButtons();
-      if (job.status === "completed") $("plan-status").textContent = "烧录工具完成 · 功能尚未验证";
+      if (job.status === "completed") $("plan-status").textContent = "固件已写入 · 请观察运行";
     }
   } else busy(true);
 }
@@ -172,27 +171,17 @@ $("prepare-form").addEventListener("submit", async (event) => {
   if (state.busy || !state.info) return;
   const request = {project_id: state.info.id, version: state.info.version,
     port: $("port-select").value || null, board: $("board-select").value || null,
-    hardware_reviewed: $("hardware-reviewed").checked && $("risk-reviewed").checked,
     rebuild: $("rebuild").checked};
   notice(); invalidate(); busy(true);
   try {const job = await api("/prepare", request); renderJob(job); pollJob(job.id);}
   catch (e) {busy(false); notice(e.message);}
 });
-$("flash-button").addEventListener("click", () => {
+$("flash-button").addEventListener("click", async () => {
   if (state.busy || !state.plan?.ready) return;
   if (Date.now() > state.plan.expires_at * 1000) {invalidate(); notice("预览已过期，请重新准备。"); return;}
-  $("confirm-summary").textContent = "工程：" + state.plan.project_id + " · v" + state.plan.version +
-    "\n串口：" + state.plan.port.device + "\n板卡：" + (state.plan.profile.module || state.plan.profile.board);
-  $("confirm-text").value = ""; $("execute-button").disabled = true;
-  $("confirm-dialog").showModal(); $("confirm-text").focus();
-});
-$("confirm-text").addEventListener("input", () => {$("execute-button").disabled = $("confirm-text").value !== "确认烧录";});
-$("dismiss-confirm").addEventListener("click", () => $("confirm-dialog").close());
-$("execute-button").addEventListener("click", async () => {
-  if (!state.plan?.ready || $("confirm-text").value !== "确认烧录" || state.busy) return;
   const id = state.plan.plan_id;
-  $("confirm-dialog").close(); notice(); busy(true);
-  try {const job = await api("/execute", {plan_id: id, confirmation_text: "确认烧录"}); state.plan = null; renderJob(job); pollJob(job.id);}
+  notice(); busy(true);
+  try {const job = await api("/execute", {plan_id: id}); state.plan = null; renderJob(job); pollJob(job.id);}
   catch (e) {busy(false); invalidate(); notice(e.message);}
 });
 $("cancel-button").addEventListener("click", async () => {
@@ -205,7 +194,7 @@ $("refresh-projects").addEventListener("click", () => {invalidate(); refreshProj
 $("refresh-ports").addEventListener("click", () => {invalidate(); refreshPorts().catch((e) => notice(e.message));});
 $("project-search").addEventListener("input", filterProjects);
 $("project-select").addEventListener("change", chooseProject);
-for (const id of ["port-select", "board-select", "hardware-reviewed", "risk-reviewed", "rebuild"]) $(id).addEventListener("change", invalidate);
+for (const id of ["port-select", "board-select", "rebuild"]) $(id).addEventListener("change", invalidate);
 
 (async () => {
   try {

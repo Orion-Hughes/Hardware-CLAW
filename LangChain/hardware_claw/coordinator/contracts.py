@@ -17,13 +17,17 @@ class RunStageInput(StrictModel):
     expected_project_version: int | None = Field(default=None, ge=0)
     repair_from: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$',
         description='当前修订最近一次可定位的失败阶段交接ID。仅生成修订时传入。')
+    generation_mode: Literal['create', 'modify'] | None = Field(default=None,
+        description='仅generation使用。create按已确认选型生成；modify读取绑定工程背景并局部修改，未指定则宿主按已有设计判断。')
+    review_from: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$',
+        description='主Agent指定的已完成verification交接ID，非报告路径。modify时宿主校验当前工程与版本并附上整批明确错误。')
 
 
 class ReadTaskEvidenceInput(StrictModel):
     kind: Literal['index', 'stage', 'source', 'simulation'] = 'index'
     ref: str | None = Field(default=None, max_length=180,
         description='stage使用交接ID，source使用已登记的工程相对路径，simulation使用MCP会话ID；省略则读当前仿真报告。')
-    filename: str | None = Field(default=None, max_length=80, description='仿真证据清单中的文件；stage也可指定build.log或plan.json。')
+    filename: str | None = Field(default=None, max_length=80, description='仿真证据清单中的文件；stage也可指定build.log、review.json或旧plan.json。')
     offset: int = Field(default=0, ge=0,
         description='从0开始的字符偏移，仅用于日志、plan.json或source_unit=characters；不是行号。')
     limit: int = Field(default=3000, ge=1, le=6000,
@@ -64,6 +68,7 @@ class StageResult(StrictModel):
     source_refs: list[str] = Field(default_factory=list, max_length=32)
     detail_ref: str | None = None
     verification_plan_ref: str | None = None
+    review_report_ref: str | None = None
     compatibility: CompatibilityReview | None = None
     removed_hardware_ids: list[str] = Field(default_factory=list, max_length=32)
     change_reason: str | None = Field(default=None, max_length=1200)

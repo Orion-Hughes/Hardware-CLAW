@@ -9,9 +9,9 @@
 - 恢复任务：加 `--task 任务ID`；绑定工程：加 `--project 工程ID`。
 - 离线回归：`.\.venv\Scripts\python.exe -X utf8 -B -m unittest discover -s tests -v`。
 - 查看参数：`.\.venv\Scripts\python.exe -X utf8 -B main.py --help`，不调用 API。
-- 烧录：点击网页顶部“固件烧录”，选择工程、串口，编译准备并人工二次确认；无需命令行。CLI 保留为可选入口，见 [烧录指南](../docs/guides/FLASHING.md)。
+- 烧录：点击网页顶部“固件烧录”，选择工程、串口和目标配置，准备后点击“烧录到开发板”；不重复勾选或弹窗确认。CLI 为可选入口，见 [烧录指南](../docs/guides/FLASHING.md)。
 
-网页烧录使用独立 N32R16V 实物构建（32MB OPI Flash / 启用OPI PSRAM，采购记录标称16MB，未实物验证）。仿真 `build.json` 与实物 `build-physical.json` 分开，不改原工程源码和Wokwi导出。
+网页烧录使用独立 N32R16V 实物构建（32MB OPI Flash / 16MB OPI PSRAM 配置），已完成实物写入、串口运行与显示联调；未做全容量内存验收。仿真 `build.json` 与实物 `build-physical.json` 分开，烧录服务不改原工程源码和Wokwi导出。
 
 API 配置集中在 `hardware_claw/api_config.py`。本地 `DS_Api.txt` 只放密钥本身，不提交 Git；也支持 `DEEPSEEK_API_KEY` 环境变量。更换后重启服务。
 

@@ -1,6 +1,8 @@
 """Small FTA-style handoffs: requirements -> scenarios -> timed input/observation events."""
 from typing import Any, Literal
-from pydantic import Field
+import math
+import re
+from pydantic import Field, model_validator
 from ..coordinator.contracts import StrictModel
 
 TIMELINE_EVENT_LIMIT = 32
@@ -37,12 +39,79 @@ class TestPlan(StrictModel):
     gaps: list[Gap] = Field(default_factory=list, max_length=24)
 
 
+class ObservationRule(StrictModel):
+    """Small declarative checks, not executable code or project-specific log parsers."""
+    kind: Literal["numeric", "text", "digital", "review"]
+    operator: Literal["eq", "ne", "lt", "le", "gt", "ge", "between",
+                      "contains", "increases", "decreases", "unchanged", "capture"] | None = None
+    value: float | str | None = None
+    upper: float | None = None
+    tolerance: float = Field(default=0, ge=0)
+    pattern: str | None = Field(default=None, max_length=256,
+        description="numeric串口提取规则，恰好一个命名捕获组value；只声明，不在规划时执行正则。")
+    reference_event: int | None = Field(default=None, ge=0,
+        description="相对比较使用同一时间线中更早的numeric采证事件索引，从0开始。")
+    unit: str | None = Field(default=None, max_length=40)
+    basis_type: Literal["requirement", "documentation", "assumption"] = "requirement"
+    basis_ref: str | None = Field(default=None, max_length=240)
+    reason: str = Field(min_length=1, max_length=1000)
+
+    @model_validator(mode="after")
+    def coherent(self):
+        for value in (self.value, self.upper, self.tolerance):
+            if isinstance(value, (int, float)) and not math.isfinite(value):
+                raise ValueError("规则数值必须有限")
+        relative = self.operator in {"increases", "decreases", "unchanged"}
+        if self.kind == "review":
+            if (self.operator is not None or self.value is not None or self.upper is not None
+                    or self.pattern is not None or self.reference_event is not None or self.tolerance != 0
+                    or self.unit is not None):
+                raise ValueError("review只提供依据和原因，不接受假装可执行的比较参数")
+            return self
+        if not self.basis_ref:
+            raise ValueError("机器规则需要basis_ref，指向需求ID或已提供资料")
+        if self.kind == "numeric":
+            if self.operator not in {"eq", "ne", "lt", "le", "gt", "ge", "between",
+                                     "increases", "decreases", "unchanged", "capture"}:
+                raise ValueError("numeric比较符无效")
+            if not self.pattern:
+                raise ValueError("numeric需要串口pattern提取value")
+            try:
+                compiled = re.compile(self.pattern)
+            except re.error as exc:
+                raise ValueError("pattern语法无效") from exc
+            if compiled.groups != 1 or set(compiled.groupindex) != {"value"}:
+                raise ValueError("pattern需要且只能有一个命名捕获组value")
+            if self.operator == "capture":
+                if self.value is not None or self.upper is not None or self.reference_event is not None or self.tolerance != 0:
+                    raise ValueError("capture只提取基线，不接受比较值、引用或容差，不产生通过/失败")
+            elif relative:
+                if self.reference_event is None or self.value is not None or self.upper is not None:
+                    raise ValueError("相对比较需要reference_event，不接受固定value/upper")
+            elif (type(self.value) not in (int, float) or self.reference_event is not None
+                  or (self.operator == "between") != (self.upper is not None)):
+                raise ValueError("绝对比较需要数值value；between还需upper；不接受reference_event")
+            if self.upper is not None and self.value > self.upper:
+                raise ValueError("between的value不能大于upper")
+        elif self.kind == "text":
+            if (self.operator not in {"eq", "contains"} or not isinstance(self.value, str) or not self.value
+                    or self.pattern is not None or self.reference_event is not None
+                    or self.upper is not None or self.tolerance != 0 or self.unit is not None):
+                raise ValueError("text只接受eq/contains和非空文本value")
+        elif (self.operator not in {"eq", "ne"} or type(self.value) not in (int, float)
+              or self.value not in (0, 1) or self.pattern is not None or self.reference_event is not None
+              or self.upper is not None or self.tolerance != 0 or self.unit is not None):
+            raise ValueError("digital只接受eq/ne和0/1，不能表达电压或PWM测量")
+        return self
+
+
 class Event(StrictModel):
     at_ms: int = Field(ge=0, le=60000)
     action: Literal['set', 'read', 'write']
     channel: str
     value: Any = None
     expected: str | None = Field(default=None, max_length=1000)
+    rule: ObservationRule | None = None
 
 
 class Timeline(StrictModel):
@@ -76,7 +145,7 @@ def check_plan(value, requirements, io_map):
             raise ValueError(f'{scenario.test_id}:未知channel={scenario.channel}；可用={sorted(channels)}')
 
 
-def compile_timeline(value, scenario, io_map):
+def compile_timeline(value, scenario, io_map, *, source_refs=()):
     """Translate explicit events only. No simulator import, dispatch or behavioral verdict."""
     from .simulation_mcp import MCPAction, InspectSimulationInput, MCP_ACTION_LIMIT
     errors = []
@@ -132,11 +201,36 @@ def compile_timeline(value, scenario, io_map):
         if event.action == 'read':
             if not event.expected or not event.expected.strip():
                 errors.append(f'{prefix}:采证read需要expected，说明如何评估和证据限制'); continue
+            rule = event.rule or ObservationRule(kind="review", reason=event.expected)
+            if rule.basis_type == "requirement" and rule.basis_ref and rule.basis_ref not in scenario.requirement_ids:
+                errors.append(f'{prefix}:basis_ref不属于当前场景的需求')
+            if rule.basis_type == "documentation" and rule.basis_ref not in source_refs:
+                errors.append(f'{prefix}:basis_ref不是提供的资料引用')
+            if rule.kind in {"numeric", "text"} and binding['operation'] != 'wokwi_read_serial':
+                errors.append(f'{prefix}:numeric/text只适用于当前串口观测，不能测电压、波形或状态')
+            if rule.kind == "digital" and binding['operation'] != 'wokwi_read_pin':
+                errors.append(f'{prefix}:digital需要已登记的数字引脚通道')
+            if rule.reference_event is not None:
+                earlier = rule.reference_event
+                prior = value.events[earlier] if earlier < index else None
+                if (prior is None or prior.action != "read" or prior.channel != event.channel
+                        or prior.rule is None or prior.rule.kind != "numeric"
+                        or prior.rule.pattern != rule.pattern or prior.rule.unit != rule.unit):
+                    errors.append(f'{prefix}:reference_event须为更早的同通道、同提取方式和单位的numeric读取')
             observations.append({'event_index':index, 'action_index':len(actions),
                                  'channel':event.channel, 'expected':event.expected,
-                                 'evaluation':'not_executed; textual criterion requires later evaluation'})
-        elif event.expected is not None:
-            errors.append(f'{prefix}:expected只用于read采证事件'); continue
+                                 'rule':rule.model_dump(),
+                                 'checkability':'manual_review' if rule.kind == 'review' else 'declarative',
+                                 'acceptance_eligible':rule.kind != 'review' and rule.operator != 'capture'
+                                                       and rule.basis_type != 'assumption',
+                                 'basis_semantics':'not_reviewed',
+                                 'evidence_scope':('firmware_serial_report_only'
+                                     if binding['operation'] == 'wokwi_read_serial' else
+                                     'digital_logic_only' if binding['operation'] == 'wokwi_read_pin'
+                                     else 'manual_review_only'),
+                                 'evaluation':'not_executed; rule basis still requires overall review'})
+        elif event.expected is not None or event.rule is not None:
+            errors.append(f'{prefix}:expected/rule只用于read采证事件'); continue
         try:
             actions.append(MCPAction(operation=binding['operation'], arguments=args))
         except ValueError as exc:
@@ -154,4 +248,5 @@ def compile_timeline(value, scenario, io_map):
     return {'test_id':scenario.test_id, 'expected_observable':scenario.expected_observable,
             'requirement_ids':scenario.requirement_ids, 'actions':[a.model_dump() for a in validated.actions],
             'observations':observations, 'time_basis':'host_wall_schedule_not_simulation_time',
-            'session':'independent; host starts/closes if executed later', 'execution_performed':False}
+            'session':'independent; host starts/closes if executed later', 'execution_performed':False,
+            'rule_schema_version':1, 'functional_verdict':'unverified'}

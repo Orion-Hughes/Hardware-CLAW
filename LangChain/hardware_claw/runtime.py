@@ -164,7 +164,7 @@ async def execute_turn(model, question, history, emit, *, coordinator, timeout=N
         try:
             summary['coordinator'] = coordinator.state()
             if coordinator.project:
-                summary['project'] = coordinator.project.delivery()
+                summary['project'] = coordinator.delivery_state()
                 latest = summary['coordinator']['stage_progress']['generation']['latest_status']
                 summary['workflow_status'] = (
                     'ready_for_vscode' if summary['project']['delivery_status'] == 'ready_for_vscode'

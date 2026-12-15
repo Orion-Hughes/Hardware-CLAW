@@ -18,7 +18,7 @@ from hardware_claw.coordinator import Coordinator, TaskStore, WorkflowError
 from hardware_claw.projects.gpio_map import build_gpio_map
 from hardware_claw.projects.service import ProjectService, ProjectError, ROOT
 from hardware_claw.runtime import execute_turn
-from hardware_claw.stages.verification import attach_verification, validate_saved_plan
+from hardware_claw.stages.verification import VerificationPlanningExecutor, validate_saved_plan
 from hardware_claw.stages.verification_context import planning_context, project_identity
 
 REQS = {'requirements':[{'id':'R1','description':'fixture requirement','source_line':1}]}
@@ -35,27 +35,62 @@ class PlanningModel(BaseChatModel):
     mode: str = 'normal'
     _calls: list = PrivateAttr(default_factory=list)
     _bad: bool = PrivateAttr(default=False)
+    _tools: set = PrivateAttr(default_factory=set)
     @property
     def _llm_type(self): return 'offline-planning-fixture'
-    def bind_tools(self, tools, **kwargs): return self
+    def bind_tools(self, tools, **kwargs):
+        self._tools = {t.name if hasattr(t, 'name') else t.get('function', {}).get('name', t.get('name'))
+                       for t in tools}
+        return self
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         usage={'input_tokens':10,'output_tokens':2,'total_tokens':12}
-        if kwargs.get('response_format'):
+        if 'inspect_project' in self._tools:
             self._calls.append(messages)
-            payload=json.loads(messages[-1].content)
-            context=payload['input']
-            if 'spec_text' in context:
-                data=REQS
-                if self.mode=='bad_json' and not self._bad:
-                    self._bad=True
-                    return ChatResult(generations=[ChatGeneration(message=AIMessage(content='{broken',usage_metadata=usage))])
-            elif 'scenario' in context:
-                data=copy.deepcopy(TIMELINE)
-                if self.mode=='bad_channel': data['events'][0]['channel']='not_registered'
+            def received(name):
+                return [json.loads(m.content) for m in messages if isinstance(m, ToolMessage) and m.name == name]
+            def call(name, args):
+                return {'name': name, 'args': args, 'id': f'{len(messages)}-{name}'}
+            if not received('inspect_project'):
+                calls = [call('inspect_project', {'section':'overview'})]
+            elif not received('save_verification_requirements'):
+                lines = received('inspect_project')[0]['data']['source_lines']
+                calls = [call('save_verification_requirements', {'items':[
+                    {'description':lines[0]['text'], 'source_line':lines[0]['line']}]})]
+            elif self.mode == 'batch' and not received('read_verification_resources'):
+                brief = received('inspect_project')[0]['data']
+                refs = [f['ref'] for f in brief['files'] if f['ref'].endswith('.cpp')]
+                calls = [call('read_verification_resources', {'requests': [{'ref': ref} for ref in refs]})]
+            elif self.mode == 'all_gaps':
+                calls = [] if received('check_test_suite') else [call('check_test_suite', {
+                    'gaps':[{'requirement_ids':['R1'],'reason':'fixture not observable'}]})]
+            elif not received('save_test_case') or (
+                    received('save_test_case')[-1].get('execution_status', 'error') == 'error'
+                    and len(received('save_test_case')) < 3):
+                if self.mode == 'bad_json' and not self._bad:
+                    self._bad = True
+                    return ChatResult(generations=[ChatGeneration(message=AIMessage(content='',
+                        invalid_tool_calls=[{'name':'save_test_case','args':'{broken',
+                                             'id':'broken-arguments','error':'fixture syntax error'}],
+                        usage_metadata=usage))])
+                args = {'requirement_ids':['R1'], 'reason':'fixture observation',
+                        'expected_observable':'manual observation, no hardware acceptance',
+                        'steps':[{'action':'read','channel':'serial','expected':'fixture output'}]}
+                if self.mode == 'bad_channel':
+                    args['steps'][0]['channel'] = 'not_registered'
+                if self.mode == 'rule':
+                    args['steps'][0]['rule'] = {'kind':'text','operator':'contains','value':'fixture',
+                        'basis_ref':'R1','reason':'software mechanism only'}
+                calls = [call('save_test_case', args)]
+            elif received('save_test_case')[-1].get('execution_status', 'error') == 'error':
+                calls = []
+            elif not received('check_test_suite'):
+                calls = [call('check_test_suite', {})]
+            elif not received('submit_review'):
+                calls = [call('submit_review', {'summary':'Fixture review: plan only, not executed.'})]
             else:
-                data={'test_plan':[CASE], 'gaps':[]}
-                if self.mode=='all_gaps': data={'test_plan':[], 'gaps':[{'requirement_ids':['R1'],'reason':'not observable'}]}
-            msg=AIMessage(content=json.dumps(data),usage_metadata=None if self.mode=='no_usage' else usage)
+                calls = []
+            msg=AIMessage(content='' if calls else 'Planning stopped; never simulated.',
+                          tool_calls=calls, usage_metadata=None if self.mode=='no_usage' else usage)
         else:
             last=messages[-1]
             if not isinstance(last,ToolMessage): name,args='get_task_state',{}
@@ -179,23 +214,31 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
 
     async def invoke(self,mode='normal'):
         self.model=PlanningModel(mode=mode)
-        attach_verification(self.c,self.model,self.emit)
+        self.c.executors["verification"] = VerificationPlanningExecutor(self.model,self.c,self.emit)
         return await self.c.run_stage('verification','fixture planning',self.c.state()['version'],
                                       expected_project_version=self.project.get()['version'])
 
     def detail(self,result):
         return self.store.record(self.c.task_id,result['result']['detail_ref'])
 
-    async def test_fixed_pipeline_preserves_project_and_does_not_claim_verified(self):
+    async def test_tool_agent_preserves_project_and_does_not_claim_verified(self):
         result=await self.invoke()
         self.assertEqual(result['status'],'completed',result)
         detail=self.detail(result)
-        self.assertEqual(detail['metrics']['model_responses'],3)
-        self.assertEqual(detail['metrics']['tokens_reported'],36)
-        self.assertEqual(self.c.state()['usage_by_role']['verification']['total_tokens'],36)
+        self.assertEqual(detail['metrics']['model_responses'],6)
+        self.assertEqual(detail['metrics']['tokens_reported'],72)
+        self.assertEqual(self.c.state()['usage_by_role']['verification']['total_tokens'],72)
+        self.assertEqual(detail['metrics']['tool_calls'],5)
         plan=self.store.record(self.c.task_id,result['result']['verification_plan_ref'])
         self.assertFalse(plan['execution_performed'])
         self.assertTrue((Path(detail['path'])/'plan.md').is_file())
+        folder = Path(detail['path'])
+        self.assertTrue((folder/'input-checks.json').is_file())
+        initial = json.loads((folder/'acceptance-status.json').read_text('utf8'))
+        self.assertEqual(initial['overall'], 'unverified')
+        self.assertEqual(initial['counts']['unverified'], 1)
+        self.assertEqual(plan['compiled'][0]['observations'][0]['rule']['kind'], 'review')
+        self.assertEqual(plan['rule_summary']['review_or_assumption_observations'], 1)
         self.assertEqual(project_identity(self.project),self.before)
         self.assertEqual(self.project.delivery()['behavior'],'not_run')
         self.build_mock.assert_not_called()
@@ -204,27 +247,57 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(WorkflowError) as err:
             self.c.deliver(self.c.state()['version'],self.project.get()['version'],'verified')
         self.assertEqual(err.exception.code,'NOT_VERIFIED')
-        for call in self.model._calls: self.assertEqual(len(call),2)
+        self.assertTrue(all('fixture requirement' not in str(call[1].content)
+                            for call in self.model._calls[:1]))
         for path in Path(detail['path']).glob('request-*.json'):
-            self.assertEqual(json.loads(path.read_text('utf8'))['tools'],[])
+            self.assertTrue(json.loads(path.read_text('utf8'))['tools'])
 
-    async def test_json_retry_includes_candidate_and_actual_errors_only_current_step(self):
+    async def test_invalid_tool_json_is_returned_for_local_repair(self):
         result=await self.invoke('bad_json')
         self.assertEqual(result['status'],'completed',result)
-        self.assertEqual(len(self.model._calls),4)
-        repaired=json.loads(self.model._calls[1][-1].content)
-        self.assertEqual(repaired['correction']['previous_candidate'],'{broken')
-        self.assertTrue(repaired['correction']['all_errors'])
-        self.assertNotIn('correction',json.loads(self.model._calls[2][-1].content))
+        self.assertEqual(len(self.model._calls),7)
+        detail = self.detail(result)
+        feedback = next(e for e in detail['events'] if e['kind'] == 'tool_argument_feedback')
+        self.assertIn('{broken', feedback['content'])
+        self.assertIn('parser_error', feedback['content'])
+
+    async def test_machine_rule_passes_translation_not_functional_acceptance(self):
+        result = await self.invoke('rule')
+        self.assertEqual(result['status'], 'completed', result)
+        record = self.store.record(self.c.task_id, result['result']['verification_plan_ref'])
+        observation = record['compiled'][0]['observations'][0]
+        self.assertEqual(observation['rule']['kind'], 'text')
+        self.assertEqual(observation['evidence_scope'], 'firmware_serial_report_only')
+        self.assertEqual(record['functional_verdict'], 'unverified')
+        self.assertFalse(record['execution_performed'])
+        self.assertEqual(record['rule_summary']['review_or_assumption_observations'], 0)
+        self.build_mock.assert_not_called()
+        self.mcp_mock.assert_not_called()
+
+    async def test_single_brief_batch_read_and_submission_use_the_real_tool_graph(self):
+        result = await self.invoke('batch')
+        self.assertEqual(result['status'], 'completed', result)
+        detail = self.detail(result)
+        tools = [e for e in detail['events'] if e['kind'] == 'tool']
+        self.assertEqual(sum(e['name'] == 'inspect_project' for e in tools), 1)
+        self.assertEqual(sum(e['name'] == 'read_verification_resources' for e in tools), 1)
+        self.assertFalse(any(e['name'] == 'get_test_capabilities' for e in tools))
+        self.assertEqual(detail['metrics']['resource_batches'], 1)
+        self.assertGreater(detail['metrics']['resource_text_characters'], 0)
+        self.assertEqual(project_identity(self.project), self.before)
+        self.assertEqual(tools[-1]['name'], 'submit_review')
+        self.assertFalse(tools[-1]['result']['data']['execution_performed'])
 
     async def test_invalid_case_is_not_silently_dropped(self):
         result=await self.invoke('bad_channel')
         self.assertEqual(result['status'],'blocked')
-        self.assertIn('PLAN_INVALID',result['result']['blockers'])
-        self.assertEqual(len(self.model._calls),5)
+        self.assertIn('PLAN_NOT_SUBMITTED',result['result']['blockers'])
+        self.assertEqual(len(self.model._calls),6)
         detail=self.detail(result)
         self.assertFalse((Path(detail['path'])/'plan.json').exists())
-        self.assertEqual(len(list(Path(detail['path']).glob('errors-*.json'))),3)
+        errors=[e for e in detail['events'] if e['kind']=='tool' and e['result']['execution_status']=='error']
+        self.assertEqual(len(errors),3)
+        self.assertTrue((Path(detail['path'])/'draft.json').is_file())
 
     async def test_budget_stops_next_call_and_preserves_response(self):
         with patch.object(limits,'VERIFICATION_TOTAL_TOKENS',11):
@@ -232,7 +305,7 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'],'blocked')
         self.assertEqual(len(self.model._calls),1)
         self.assertEqual(self.detail(result)['metrics']['tokens_reported'],12)
-        self.assertTrue((Path(self.detail(result)['path'])/'requirements.json').is_file())
+        self.assertTrue((Path(self.detail(result)['path'])/'response-001.json').is_file())
         with self.assertRaises(WorkflowError):self.c.check_budget()
 
     async def test_missing_usage_stops_unmetered_calls(self):
@@ -245,8 +318,9 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
     async def test_all_gaps_cannot_be_completed(self):
         result=await self.invoke('all_gaps')
         self.assertEqual(result['status'],'blocked')
-        self.assertIn('NO_EXECUTABLE_SCENARIOS',result['result']['blockers'])
-        self.assertEqual(len(self.model._calls),2)
+        self.assertIn('PLAN_NOT_SUBMITTED',result['result']['blockers'])
+        errors = [e for e in self.detail(result)['events'] if e['kind']=='tool' and e['name']=='check_test_suite']
+        self.assertIn('NO_EXECUTABLE_SCENARIOS',str(errors))
 
     async def test_changed_project_invalidates_record(self):
         result=await self.invoke()
@@ -259,11 +333,14 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_main_routes_to_builtin_planner_and_includes_child_usage(self):
         self.c.builtin_stages=True
-        status=await execute_turn(PlanningModel(),'fixture planning',[],self.emit,coordinator=self.c)
+        def attach_legacy(c, model, emit):
+            c.executors["verification"] = VerificationPlanningExecutor(model, c, emit)
+        with patch("hardware_claw.stages.verification.attach_verification", side_effect=attach_legacy):
+            status=await execute_turn(PlanningModel(),'fixture planning',[],self.emit,coordinator=self.c)
         self.assertEqual(status,'completed')
         summary=next(d for k,d in reversed(self.events) if k=='summary')
-        self.assertEqual(summary['tokens_reported'],72)
-        self.assertEqual(summary['model_responses'],6)
+        self.assertEqual(summary['tokens_reported'],108)
+        self.assertEqual(summary['model_responses'],9)
         self.assertTrue(any(k=='verification_plan' for k,_ in self.events))
         self.assertEqual(project_identity(self.project),self.before)
 
@@ -277,7 +354,7 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(any('/drivers/' in ref for ref in context['documents']))
         self.assertEqual(project_identity(self.project),self.before)
 
-    async def test_complete_wiring_report_reaches_plan_and_timeline(self):
+    async def test_complete_wiring_report_is_available_without_automatic_prompt_injection(self):
         from hardware_claw.projects.gpio_map import build_gpio_map
         result=await self.invoke()
         self.assertEqual(result['status'],'completed')
@@ -290,25 +367,22 @@ class PlannerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r['gpio'] for r in expected['rows']],[43,44])
         self.assertEqual(expected['rows'][0]['board_pins'],['TX'])
         self.assertTrue(expected['sources'])
-        for path in folder.glob('request-*.json'):
-            request=json.loads(path.read_text('utf8'))
-            payload=json.loads(request['messages'][1]['content'])['input']
-            if request['step']=='requirements':
-                self.assertNotIn('io_map',payload)  # Requirement extraction remains source-only.
-            else:
-                self.assertEqual(payload['io_map']['wiring'],expected)
+        first=json.loads((folder/'request-001.json').read_text('utf8'))
+        self.assertNotIn('io_map',first['messages'][1]['content'])
+        from hardware_claw.stages.verification_workbench import VerificationWorkbench
+        bench=VerificationWorkbench(self.c,{},folder,context)
+        self.assertEqual(bench.inspect('wiring'),expected)
         self.assertEqual(project_identity(self.project),self.before)
 
-    async def test_wiring_is_included_in_corrections_but_not_an_operation(self):
+    async def test_wiring_is_not_an_operation_and_errors_are_local_tool_feedback(self):
         result=await self.invoke('bad_channel')
         self.assertEqual(result['status'],'blocked')
         folder=Path(self.detail(result)['path'])
         context=json.loads((folder/'context.json').read_text('utf8'))
-        for path in folder.glob('request-*.json'):
-            request=json.loads(path.read_text('utf8'))
-            payload=json.loads(request['messages'][1]['content'])
-            if request['step']=='timeline':
-                self.assertEqual(payload['input']['io_map'],context['io_map'])
+        errors=[e for e in self.detail(result)['events'] if e['kind']=='tool'
+                and e['result']['execution_status']=='error']
+        self.assertTrue(errors)
+        self.assertNotIn('project_files',str(errors))
         for channel in ('wiring','GPIO43'):
             value=Timeline.model_validate({**TIMELINE,'events':[
                 {'at_ms':0,'action':'read','channel':channel,'expected':'fixture'}]})

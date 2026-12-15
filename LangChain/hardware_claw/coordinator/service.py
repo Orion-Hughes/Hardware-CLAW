@@ -14,7 +14,7 @@ from ..projects.service import ProjectError
 STAGES = {
     'selection': '需求理解、资料查询与选型；讨论请求到此结束。',
     'generation': '接线与固件设计、生成候选；程序检查、编译并导出当前修订。',
-    'verification': '根据当前工程生成具体仿真计划；仅规划，不编译、不运行仿真、不修改固件。',
+    'verification': '审查整个工程、汇总证据并提出修改及补证据建议；审查完成不代表功能通过，不改工程。',
 }
 TOKEN_STOPS = {'TOKEN_BUDGET', 'GENERATION_TOKEN_BUDGET'}
 
@@ -24,11 +24,13 @@ def passed(report):
 
 
 class Coordinator:
-    def __init__(self, task_id, *, store=None, project=None, executors=None, builtin_stages=False):
+    def __init__(self, task_id, *, store=None, project=None, executors=None, builtin_stages=False,
+                 simulation_policy=None):
         self.store = store or TaskStore()
         self.task_id, self.project = task_id, project
         self.executors = dict(executors or {})
         self.builtin_stages = builtin_stages
+        self.simulation_policy = simulation_policy
         self.model_stop_reason = None
         if set(self.executors) - STAGES.keys():
             raise WorkflowError('INVALID_STAGE', '只能注册固定的三个阶段。')
@@ -60,8 +62,25 @@ class Coordinator:
             return None
         p = self.project.get()
         return {k: p.get(k) for k in ('project_id', 'version', 'template', 'requirements',
-                                     'file_check', 'build', 'simulation', 'behavior')} | {
+                                     'file_check', 'build', 'simulation', 'behavior', 'evaluation')} | {
             'export': {k: p['export'].get(k) for k in ('version','archive','simulation_folder')} if p.get('export') else None}
+
+    def simulation_authorization(self):
+        policy = self.simulation_policy
+        if policy is None:
+            policy = getattr(self.executors.get('verification'), 'simulation_policy', None)
+        return {'enabled': bool(getattr(policy, 'enabled', False)),
+                'max_sessions_per_review': getattr(policy, 'max_sessions', 0),
+                'owner': 'verification',
+                'note': '宿主授权不代表后端已就绪、额度充足或功能验收通过。'}
+
+    def delivery_state(self):
+        if self.project is None:
+            return None
+        # Export manifests describe artifacts, not live host authorization.
+        return self.project.delivery() | {
+            'simulation_execution_enabled': self.simulation_authorization()['enabled'],
+            'simulation_authorization': self.simulation_authorization()}
 
     def state(self):
         state = self.store.load(self.task_id)
@@ -86,6 +105,9 @@ class Coordinator:
                 if stage == 'generation' and report.get('detail_ref'):
                     progress[stage]['evidence_ref'] = attempt['run_id']
         return state | {'project': project,
+            'runtime_permissions': {'simulation': self.simulation_authorization(),
+                'generation_compile': True, 'generation_modify': True,
+                'agent_flashing': False, 'flashing_requires_user_action': True},
             'stages': {name: {'description': description, 'available': name in self.executors}
                        for name, description in STAGES.items()},
             'stage_progress': progress,
@@ -174,16 +196,23 @@ class Coordinator:
             if stage == 'generation' and (not passed(p.get('file_check')) or not passed(p.get('build'))):
                 raise WorkflowError('UNPROVEN_COMPLETION', '生成完成必须有当前检查和编译通过记录。')
             if stage == 'verification':
-                if getattr(self.executors.get(stage), 'planning_only', False) is True:
+                if getattr(self.executors.get(stage), 'review_only', False) is True:
+                    from ..stages.project_review_records import validate_saved_review
+                    validate_saved_review(self, result.review_report_ref)
+                elif getattr(self.executors.get(stage), 'planning_only', False) is True:
                     from ..stages.verification import validate_saved_plan
                     validate_saved_plan(self, result.verification_plan_ref)
                 elif p.get('behavior') != 'pass':
                     raise WorkflowError('UNPROVEN_COMPLETION', '未有当前修订的功能通过证据；返回blocked或failed并说明缺口。')
 
     async def run_stage(self, stage, objective, expected_task_version, input_refs=None, expected_project_version=None,
-                        *, repair_from=None):
+                        *, repair_from=None, generation_mode=None, review_from=None, evidence_from=None):
         if stage not in STAGES:
             raise WorkflowError('INVALID_STAGE', '未知阶段。')
+        if generation_mode not in (None, 'create', 'modify'):
+            raise WorkflowError('INVALID_ARGUMENT', 'generation_mode只能是create或modify。')
+        if stage != 'generation' and (generation_mode is not None or review_from is not None):
+            raise WorkflowError('INVALID_ARGUMENT', 'generation_mode与review_from仅供生成阶段使用。')
         self.check_budget()
         start = time.monotonic()
         run_id = uuid.uuid4().hex
@@ -191,6 +220,41 @@ class Coordinator:
         with self.store.edit(self.task_id) as (state, con):
             self._idle(state)
             self._version(state, expected_task_version)
+            followup = None
+            if evidence_from is not None:
+                from .followup import evidence_offer
+                from ..stages.project_review_records import checked_review
+                self._check_project_version(expected_project_version)
+                if (stage != 'verification' or evidence_from != state['latest'].get('verification')
+                        or evidence_from != state.get('latest_attempts', {}).get('verification')):
+                    raise WorkflowError('INVALID_EVIDENCE_FOLLOWUP', '补测只能衔接本任务最新的已完成审查。')
+                prior = self.store.record(self.task_id, evidence_from)
+                report = checked_review(self, prior['result']['review_report_ref'])
+                followup = evidence_offer(self, report, state)
+                if not followup or followup['handoff'] != evidence_from:
+                    raise WorkflowError('EVIDENCE_FOLLOWUP_UNAVAILABLE', '无可执行补测项或补测已到限。')
+                state['followup_revision'] = expected_project_version
+            mode, background = None, None
+            if stage == 'generation':
+                mode = generation_mode or ('modify' if self.project and self.project.get().get('design') else 'create')
+                selection_ref = state['latest'].get('selection')
+                selected_ids = set(self.store.record(self.task_id, selection_ref)['result'].get('hardware_ids', [])) if selection_ref else set()
+                if mode == 'modify' and selected_ids:
+                    design = self.project.get().get('design') if self.project else None
+                    project_ids = {design['board_id'], *(c['hardware_id'] for c in design['components'])} if design else set()
+                    if selected_ids != project_ids:
+                        if generation_mode == 'modify':
+                            raise WorkflowError('SELECTION_SCOPE', '已确认新选型改变了硬件集合，请使用create按新选型更新设计。')
+                        mode = 'create'
+                if review_from is not None and mode != 'modify':
+                    raise WorkflowError('INVALID_ARGUMENT', 'review_from只用于modify模式。')
+                if mode == 'modify':
+                    from ..stages.generation_context import modification_context, dispatched_review
+                    background = modification_context(self, expected_project_version)
+                    if review_from is not None:
+                        dispatched_review(self, review_from, expected_project_version)
+                        if state.get('last_review_repair_turn') == state['turn_count']:
+                            raise WorkflowError('REVIEW_REPAIR_LIMIT', '本轮已派发一次审查修复；保留结果，等待下一轮请求。')
             latest_generation = state.get('latest_attempts', {}).get('generation')
             if stage == 'generation' and repair_from is None and latest_generation:
                 last = self.store.record(self.task_id, latest_generation)
@@ -209,7 +273,7 @@ class Coordinator:
                 state['last_evidence_repair_turn'] = state['turn_count']
             if state['stage_attempts'] >= limits.COORDINATOR_STAGE_ATTEMPTS:
                 raise WorkflowError('STAGE_BUDGET', '该任务的阶段委派次数达到上限。')
-            refs = list(dict.fromkeys([*(input_refs or []), *state['latest'].values()]))
+            refs = list(dict.fromkeys([*(input_refs or []), *([review_from] if review_from else []), *state['latest'].values()]))
             handoffs = [self.store.record(self.task_id, ref) for ref in refs]
             if any(h.get('stage') not in STAGES or 'result' not in h or h.get('status') == 'running' for h in handoffs):
                 raise WorkflowError('INVALID_REFERENCE', 'input_refs只接受已结束阶段的handoff_ref，不接受详细日志或主对话记录。')
@@ -222,8 +286,16 @@ class Coordinator:
                        'project_id': state['project_id'], 'expected_project_version': expected_project_version}
             if repair:
                 request['repair_evidence'] = repair
+            if followup:
+                request['evidence_followup'] = followup
             if stage == 'generation':
                 request['turn'] = state['turn_count']
+                request['generation_mode'] = mode
+                if background is not None:
+                    request['project_background'] = background
+                if review_from is not None:
+                    request['review_from'] = review_from
+                    state['last_review_repair_turn'] = state['turn_count']
             state['stage_attempts'] += 1
             state['active_run'] = run_id
             self.store.save_record(con, self.task_id, request | {'status': 'running', 'created_at': timestamp()})
@@ -239,10 +311,10 @@ class Coordinator:
                                      and h['status'] == 'completed'), None)
                     if selection_attempt_ref != current_selection_ref:
                         raise WorkflowError('MISSING_HANDOFF', '最近一次选型尚未完成，不能沿用此前选型继续生成。')
-                    if not selected or not selected['result']['hardware_ids'] or not selected['result']['requirements']:
+                    if mode == 'create' and (not selected or not selected['result']['hardware_ids'] or not selected['result']['requirements']):
                         raise WorkflowError('MISSING_HANDOFF', '生成需要明确需求和硬件选型交接。')
                     # Only the installed generation executor opts into first-project creation.
-                    if getattr(self.executors[stage], 'creates_project', False):
+                    if mode == 'create' and getattr(self.executors[stage], 'creates_project', False):
                         from ..stages.selection_state import accepted_baseline
                         _, baseline = accepted_baseline(self)
                         if baseline['invalidated']:
@@ -254,7 +326,10 @@ class Coordinator:
                             expected_project_version = request['expected_project_version']
                 if stage in ('generation', 'verification'):
                     p = self._check_project_version(expected_project_version)
-                    if stage == 'verification' and getattr(self.executors[stage], 'planning_only', False) is not True and (not passed(p.get('file_check')) or not passed(p.get('build'))):
+                    if stage == 'verification' and not (
+                            getattr(self.executors[stage], 'planning_only', False) is True or
+                            getattr(self.executors[stage], 'review_only', False) is True
+                    ) and (not passed(p.get('file_check')) or not passed(p.get('build'))):
                         raise WorkflowError('BUILD_REQUIRED', '验证需要当前修订检查和编译通过。')
                 async with asyncio.timeout(limits.COORDINATOR_STAGE_TIMEOUT_SECONDS):
                     # Host adapters own child context/tools; no parent transcript is passed.
@@ -296,6 +371,12 @@ class Coordinator:
             self.store.save_record(con, self.task_id, record)
             version = state['version'] + 1
         response = {'task_version': version, 'handoff_ref': request['run_id'], **record}
+        if request['stage'] == 'verification' and result.status == 'completed' and result.review_report_ref:
+            from ..stages.project_review_records import checked_review
+            from ..projects.review_status import publish_review
+            publish_review(self.project, checked_review(self, result.review_report_ref))
+            from ..stages.generation_context import review_dispatch
+            response.update(review_dispatch(self, record))
         if request['stage'] == 'generation' and result.detail_ref and result.status in {'blocked', 'failed'}:
             response['evidence_ref'] = request['run_id']
             from .evidence import stage_evidence, repair_action
@@ -314,7 +395,9 @@ class Coordinator:
             before = self.project.delivery()
             if scope == 'verified' and before['behavior'] != 'pass':
                 raise WorkflowError('NOT_VERIFIED', '当前没有功能通过证据；只能明确交付未验证工件。')
+            if (scope == 'verified' and (before.get('evaluation') or {}).get('overall', 'pass') != 'pass'):
+                raise WorkflowError('NOT_VERIFIED', '当前工程整体审查尚未通过，不能仅凭某项功能通过交付为已验证。')
             self.project.export(expected_project_version)
-            data = self.project.delivery()
+            data = self.delivery_state()
             state['latest_delivery'] = data
             return {'task_version': state['version'] + 1, 'scope': scope, 'delivery': data}

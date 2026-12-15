@@ -7,6 +7,12 @@
 | 安装环境、配置API、启动网页 | [环境配置](guides/SETUP.md) |
 | 了解源码和运行文件的位置 | [文件结构与数据流](guides/PROJECT_STRUCTURE.md) |
 | 理解主Agent和三个子Agent | [当前架构](architecture/OVERVIEW.md) |
+| 判断实验设计能否发现错误、查看对照结果 | [实验质量与已知局限](architecture/EXPERIMENT_QUALITY.md) |
+| 切换历史记录和新建任务 | [聊天与工程绑定](guides/CHAT_HISTORY.md) |
+| 开发Agent3验收、执行与修复闭环 | [Agent3开发顺序](architecture/VERIFICATION_ROADMAP.md) |
+| 查看Agent3工具、数据和权限边界 | [Agent3工具工作台](architecture/AGENT3_TOOLS.md) |
+| 开发MCP观测工具与受控运行逻辑 | [Agent3仿真观测](guides/AGENT3_SIMULATION.md) |
+| 理解验收状态同步与跨轮问题追踪 | [审查生命周期](guides/AGENT3_REVIEW_LIFECYCLE.md) |
 | 查看已实现功能与边界 | [当前状态](STATUS.md) |
 | 打开VS Code仿真 | [仿真交付](guides/VSCODE_DELIVERY.md) |
 | 在网页准备与烧录固件 | [烧录指南](guides/FLASHING.md) |

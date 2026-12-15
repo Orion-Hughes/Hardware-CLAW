@@ -221,7 +221,7 @@
       },
       {
         "ref": "guidance/st7789.md",
-        "purpose": "采购屏与仿真模型的尺寸差异；不提供未验证修复参数。",
+        "purpose": "采购屏与仿真模型的尺寸、方向和适用范围；仿真旋转配置不能直接当成实物结论。",
         "read_when": "before_selection",
         "load": "essential"
       }

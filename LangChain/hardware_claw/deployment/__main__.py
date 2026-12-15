@@ -24,8 +24,7 @@ async def dispatch(args):
         build = await compile_project(project, version, target=TARGET)
         if build["verdict"] != "pass":
             return {"execution_status": "blocked", "error_code": "BUILD_FAILED", "build": build}
-    return prepare_upload(project, version, port=args.port, board=args.board,
-                          hardware_reviewed=args.hardware_reviewed)
+    return prepare_upload(project, version, port=args.port, board=args.board)
 
 
 def main():
@@ -37,8 +36,6 @@ def main():
     prepare.add_argument("--rebuild", action="store_true", help="显式重新检查编译，不改生成源码")
     prepare.add_argument("--port", help="用户选择的 COM 串口，不指定时只生成不可执行预览")
     prepare.add_argument("--board", help="用户确认的 PlatformIO 板卡 ID")
-    prepare.add_argument("--hardware-reviewed", action="store_true",
-                         help="已人工核对实物规格、接线和覆盖数据风险")
     execute = commands.add_parser("execute", help="真实烧录；仅供用户显式输入确认码，不自动重试")
     execute.add_argument("--project", required=True)
     execute.add_argument("--plan", required=True)

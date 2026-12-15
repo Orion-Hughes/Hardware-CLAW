@@ -151,11 +151,13 @@ class GPIOMapToolTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.p = ProjectService.create('fixture','wire inventory mechanism','vscode',workspace=Path(self.tmp.name))
         self.tools = {t.name:t for t in make_project_tools(self.p)}
-        state = state_for({'pot':'potentiometer'}, [('mcu:1','pot:SIG')])
+        state = state_for({'pot':'potentiometer'}, [
+            ('mcu:1','pot:SIG'), ('mcu:3V3.1','pot:VCC'), ('mcu:GND.1','pot:GND')])
         self.design = state['design'] | {'goal':'fixture','simulation_only':True, 'dependencies':[], 'assumptions':[]}
 
     def test_tools_return_and_refresh_host_owned_table_without_source_changes(self):
-        self.tools['update_project_design'].invoke({'expected_version':0,'design':self.design})
+        saved = self.tools['update_project_design'].invoke({'expected_version':0,'design':self.design})
+        self.assertEqual(saved['execution_status'], 'ok')
         response = self.tools['scaffold_project'].invoke({'expected_version':1})
         self.assertEqual(response['execution_status'], 'ok')
         generated = response['data']['gpio_map']
@@ -225,10 +227,9 @@ class GPIOMapToolTests(unittest.TestCase):
 
     def test_unregistered_dependency_version_is_not_silently_installed(self):
         self.design['dependencies'] = [{'name':'ESP32Servo','version':'99.99.99'}]
-        self.p.update_design(0,self.design)
-        result = self.tools['scaffold_project'].invoke({'expected_version':1})
+        result = self.tools['update_project_design'].invoke({'expected_version':0,'design':self.design})
         self.assertEqual(result['error_code'],'UNSUPPORTED_DEPENDENCY')
-        self.assertEqual(self.p.get()['version'],1)
+        self.assertEqual(self.p.get()['version'],0)
 
 
 if __name__ == '__main__':

@@ -86,7 +86,7 @@ def task_slug(title: str, requirement: str) -> str:
     if matches:
         return matches[0][:40].strip("-_")
     words = [word for word in re.findall(r"[a-zA-Z0-9]+", requirement) if word.lower() not in STOP_WORDS]
-    fallback = "-".join(words[:3])[:32].strip("-")
+    fallback = _slug("-".join(words[:3]), 32)
     return fallback[:40].strip("-_") or "embedded_task"
 
 

@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 from hardware_claw.adapters.compiler import compile_project, fingerprint
 from hardware_claw.catalog import KnowledgeCatalog
+from hardware_claw.catalog.bundles import read_hardware_bundle
 from hardware_claw.catalog.cards import read_documents
 from hardware_claw.catalog.driver_bundles import bundle_bytes, load_bundle, project_driver_bundles
 from hardware_claw.projects.service import ProjectService, ROOT
@@ -16,6 +17,40 @@ from tests.test_projects import DESIGN
 
 
 class DriverBundleTests(unittest.TestCase):
+    def test_graphics_owns_dimensions_and_exposes_real_api_sources(self):
+        catalog = KnowledgeCatalog()
+        profile = catalog.get('st7789_240x240_simulation')['profile']
+        dependency = next(d for d in profile['driver_profile']['dependencies']
+                          if d['name'] == 'HwClawGraphics')
+        self.assertEqual(dependency['version'], '0.3.0')
+        self.assertEqual(dependency['resolution'], 'local_bundle')
+        header = next(d for d in profile['documents']['api']
+                      if d['ref'] == 'drivers/HwClawGraphics/src/HwClawGraphics.h')
+        self.assertEqual(header['load'], 'essential')
+        refs = [header['ref'], 'drivers/HwClawGraphics/README.md']
+        result = read_documents(catalog, 'st7789_240x240_simulation', refs, 60000)
+        self.assertTrue(result['complete'])
+        self.assertIn('GFXcanvas16', result['documents'][0]['content'])
+        self.assertIn('render(Target &target', result['documents'][0]['content'])
+
+    def test_graphics_component_guides_are_supplemental_and_delivered_with_bundle(self):
+        catalog = KnowledgeCatalog()
+        display = 'st7789_240x240_simulation'
+        refs = ['drivers/HwClawGraphics/components/' + name for name in
+                ('text-and-status.md', 'progress-and-clock.md')]
+        defaults = read_hardware_bundle(catalog, [display], max_characters=120_000)
+        index = {d['ref']: d for d in defaults['documents']}
+        for ref in refs:
+            self.assertEqual(index[ref]['status'], 'reference')
+            self.assertNotIn('content', index[ref])
+            self.assertNotIn(ref, defaults['missing_required_refs'])
+        excerpts = read_hardware_bundle(catalog, [display], references=refs)
+        self.assertTrue(excerpts['complete'])
+        self.assertEqual([doc['ref'] for doc in excerpts['documents']], refs)
+        self.assertTrue(all(doc.get('content') for doc in excerpts['documents']))
+        bundle = load_bundle(catalog, 'drivers/HwClawGraphics/bundle.json')
+        self.assertTrue(set(refs).issubset(bundle['all_refs']))
+
     def test_dht_profile_exposes_one_local_driver_bundle(self):
         catalog = KnowledgeCatalog()
         info = catalog.get('dht22_red_module')

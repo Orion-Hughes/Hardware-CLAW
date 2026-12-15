@@ -1,0 +1,17 @@
+{
+  "schema_version": 1,
+  "library_name": "HwClawBMP180",
+  "version": "0.1.0",
+  "origin": {"maintenance": "hardware_claw_local_bundle"},
+  "install": {
+    "destination": "lib/HwClawBMP180",
+    "managed_by": "host",
+    "platformio_lib_deps": false
+  },
+  "files": [
+    {"path": "library.properties", "role": "metadata"},
+    {"path": "src/HwClawBMP180.h", "role": "header"},
+    {"path": "src/HwClawBMP180.cpp", "role": "source"},
+    {"path": "README.md", "role": "usage_reference"}
+  ]
+}

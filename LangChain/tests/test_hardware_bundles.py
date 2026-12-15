@@ -81,6 +81,14 @@ class HardwareBundleTests(unittest.TestCase):
                         seen.add(doc['ref'])
                 self.assertLessEqual(required, seen)
 
+    def test_sensor_read_status_guidance_is_required_for_generation(self):
+        ids = ['ds1307', 'mpu6050', 'dht22_red_module', 'bmp180', 'hc_sr04']
+        data = read_hardware.invoke({'hardware_ids': ids, 'view': 'usage'})['data']
+        required = {d['ref']: set(d['essential_for']) for d in data['documents']}
+        for ident, ref in zip(ids, ('ds1307-i2c-specification', 'mpu6050-event-validity',
+                                   'dht22', 'bmp180-read-validity', 'hc-sr04-echo-timing')):
+            self.assertIn(ident, required[f'guidance/{ref}.md'])
+
     @staticmethod
     def source_fixture(sources):
         """In-memory source fixture, independent of real devices and project outputs."""

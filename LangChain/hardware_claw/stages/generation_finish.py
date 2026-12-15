@@ -3,8 +3,10 @@ import asyncio
 import json
 import re
 from pathlib import PurePosixPath
+from typing import TypedDict
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
+from langgraph.graph import StateGraph, START, END
 from pydantic import Field, ValidationError
 
 from .. import limits
@@ -20,8 +22,10 @@ SOURCE_SUFFIXES = {'.c', '.cpp', '.h', '.hpp', '.ino'}
 SOURCE_ISSUES = {'MISSING_FILE', 'MISSING_ENTRY', 'MISSING_INCLUDE',
                  'PIN_DEFINE_MISMATCH', 'OBSERVATION_REQUIRED'}
 DESIGN_ISSUES = {'INVALID_ENDPOINT', 'POWER_NOT_CONNECTED', 'POWER_SHORT',
+                 'CONTACT_BYPASSED', 'CONTACT_RAIL_SHORT', 'CONTACT_GPIO_CLAMPED', 'CONTACT_NO_GPIO',
                  'RESERVED_GPIO', 'MISSING_DESIGN_DEPENDENCY', 'LOCAL_DEPENDENCY_MUST_BE_HOST_MANAGED',
-                 'CONNECTION_MISMATCH', 'FIXED_CONFIG_MISMATCH', 'STALE_FILES'}
+                 'CONNECTION_MISMATCH', 'FIXED_CONFIG_MISMATCH', 'STALE_FILES',
+                 'I2C_ADDRESS_CONFLICT', 'I2C_ADDRESS_UNRESOLVED'}
 # A compiler error with an actual path/line in the authored project; package resolution,
 # framework failures and timeouts never qualify for the exceptional repair.
 COMPILER_ERROR = re.compile(r'^(.+?):(\d+)(?::\d+)?:\s*(?:fatal\s+)?error:', re.I)
@@ -62,28 +66,33 @@ def compiler_paths(build, paths):
     if any(ENVIRONMENT_ERROR.search(x) for x in [*build.get('diagnostics', []), build.get('log_tail', '')]):
         return {}
     output = {}
-    for line in build.get('diagnostics', []):
+    scoped = 'application_diagnostics' in build
+    for line in build.get('application_diagnostics', build.get('diagnostics', [])):
         m = COMPILER_ERROR.search(line.strip())
         if m:
             rel = m[1].replace('\\', '/').removeprefix('./')
             for path in paths:
-                if editable(path) and (rel == path or rel.endswith('/' + path)):
+                if editable(path) and (rel == path or (not scoped and rel.endswith('/' + path))):
                     output.setdefault(path, []).append(int(m[2]))
     return output
 
 
-async def inspect_candidate(project, version):
+async def build_checked_revision(project, version):
     from ..adapters.compiler import compile_project
-    check = project.check_files(version)
-    if not passed(check):
-        return {'step': 'static', 'report': check}
     current = project.get()
     if current['version'] != version:
         raise WorkflowError('PROJECT_VERSION_CONFLICT', '静态检查后候选已变化。')
     build = current.get('build')
     if not isinstance(build, dict) or build.get('version') != version:
         build = await compile_project(project, version)
-    return {'step': 'build', 'report': build, 'static': check}
+    return build
+
+
+async def inspect_candidate(project, version):
+    check = project.check_files(version)
+    if not passed(check):
+        return {'step': 'static', 'report': check}
+    return {'step': 'build', 'report': await build_checked_revision(project, version), 'static': check}
 
 
 def repair_library_sources(project):
@@ -348,26 +357,42 @@ async def request_repair(trace, model, run_id, version, evidence, *, reserved):
     return revision
 
 
-async def finish_candidate(trace, run_id, version, model, *, allow_repair=True):
+class CandidateState(TypedDict, total=False):
+    version: int
+    evidence: dict
+    repairs: int
+    used_reserve: bool
+    revised: bool
+
+
+def candidate_graph(trace, run_id, model, *, allow_repair):
     project = trace.coordinator.project
-    trace.require_usage()
-    extra_used = False
-    for attempt in range(limits.GENERATION_REPAIR_ATTEMPTS + 2):
-        try:
-            evidence = await inspect_candidate(project, version)
-        except ProjectError as exc:
-            trace.events.append({'kind': 'candidate_check_error', 'version': version, 'code': exc.code, 'message': str(exc)})
-            raise
+
+    def retain(version, evidence):
         trace.events.append({'kind': 'candidate_check', 'version': version, **evidence})
-        if evidence['step'] == 'build' and passed(evidence['report']):
-            delivery = project.export(version)
-            trace.events.append({'kind': 'candidate_export', 'version': version, 'delivery': delivery})
-            return version
-        code = ('CANDIDATE_STATIC_FAILED' if evidence['step'] == 'static' else
-                {'fail': 'CANDIDATE_BUILD_FAILED', 'timeout': 'CANDIDATE_BUILD_TIMEOUT'}
-                .get(evidence['report'].get('verdict'), 'CANDIDATE_BUILD_UNAVAILABLE'))
-        if not allow_repair:
-            break
+        return {'evidence': evidence}
+
+    async def static(state):
+        version = state['version']
+        trace.require_usage()
+        report = project.check_files(version)
+        evidence = {'step': 'static', 'report': report}
+        return {'evidence': evidence} if passed(report) else retain(version, evidence)
+
+    async def build(state):
+        version = state['version']
+        report = await build_checked_revision(project, version)
+        return retain(version, {'step': 'build', 'report': report, 'static': state['evidence']['report']})
+
+    async def export(state):
+        version = state['version']
+        delivery = project.export(version)
+        trace.events.append({'kind': 'candidate_export', 'version': version, 'delivery': delivery})
+        return {}
+
+    async def repair(state):
+        if not allow_repair or state.get('used_reserve'):
+            return {'revised': False}
         try:
             trace.coordinator.check_budget()
         except WorkflowError as exc:
@@ -376,11 +401,47 @@ async def finish_candidate(trace, run_id, version, model, *, allow_repair=True):
             reserved = True
         else:
             reserved = False
-        if extra_used or (attempt >= limits.GENERATION_REPAIR_ATTEMPTS and not reserved):
-            break
-        revised = await request_repair(trace, model, run_id, version, evidence, reserved=reserved)
-        if revised is None:
-            break
-        extra_used = reserved
-        version = revised
-    raise WorkflowError(code, f'修订 {version} 未通过程序检查或编译；已保留诊断与候选，未导出。')
+        if state.get('repairs', 0) >= limits.GENERATION_REPAIR_ATTEMPTS and not reserved:
+            return {'revised': False}
+        version = await request_repair(trace, model, run_id, state['version'], state['evidence'], reserved=reserved)
+        if version is None or version == state['version']:
+            return {'revised': False}
+        return {'version': version, 'revised': True, 'repairs': state.get('repairs', 0) + 1, 'used_reserve': reserved}
+
+    async def stopped(state):
+        evidence = state['evidence']
+        code = ('CANDIDATE_STATIC_FAILED' if evidence['step'] == 'static' else
+                {'fail': 'CANDIDATE_BUILD_FAILED', 'timeout': 'CANDIDATE_BUILD_TIMEOUT'}
+                .get(evidence['report'].get('verdict'), 'CANDIDATE_BUILD_UNAVAILABLE'))
+        raise WorkflowError(code, f"修订 {state['version']} 未通过程序检查或编译；已保留诊断与候选，未导出。")
+
+    def checked_node(name, fn):
+        async def invoke(state):
+            trace.events.append({'kind': 'graph_node', 'node': name, 'version': state['version']})
+            try:
+                return await fn(state)
+            except ProjectError as exc:
+                trace.events.append({'kind': 'candidate_check_error', 'version': state['version'],
+                                     'code': exc.code, 'message': str(exc)})
+                raise
+        return invoke
+
+    graph = StateGraph(CandidateState)
+    for name, fn in [('static_check', static), ('compile', build), ('export', export),
+                     ('diagnostic_repair', repair), ('stop', stopped)]:
+        graph.add_node(name, checked_node(name, fn))
+    graph.add_edge(START, 'static_check')
+    success = lambda state: passed(state['evidence']['report'])
+    graph.add_conditional_edges('static_check', success, {True: 'compile', False: 'diagnostic_repair'})
+    graph.add_conditional_edges('compile', success, {True: 'export', False: 'diagnostic_repair'})
+    graph.add_conditional_edges('diagnostic_repair', lambda state: state['revised'], {True: 'static_check', False: 'stop'})
+    graph.add_edge('export', END)
+    graph.add_edge('stop', END)
+    return graph.compile()
+
+
+async def finish_candidate(trace, run_id, version, model, *, allow_repair=True):
+    graph = candidate_graph(trace, run_id, model, allow_repair=allow_repair)
+    result = await graph.ainvoke({'version': version},
+        config={'recursion_limit': 8 + 4 * (limits.GENERATION_REPAIR_ATTEMPTS + 1)})
+    return result['version']

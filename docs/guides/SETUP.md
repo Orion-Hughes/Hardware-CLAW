@@ -49,7 +49,7 @@ py -3.12 -m venv tools\platformio-venv
 ## 4. 启动、停止与继续
 
 - 双击 `LangChain/Start-Agent.cmd`。服务只监听 `127.0.0.1:8000`；端口被其他程序占用时不会替你关闭其他程序。
-- 网页普通文本进入主协调流程；`/new 需求` 新建任务，`/project 工程ID` 绑定工程。
+- 新聊天直接输入需求。已有工程记录只读，使用 `/new 需求` 新建任务。
 - 双击 `LangChain/Stop-Agent.cmd` 停止服务。关闭网页不等于停机。
 - 改动源码、密钥或配置后重启。服务日志与启动状态在 `temp/chainlit-runtime/`，界面配置从程序目录复制过去，不应直接改运行缓存。
 
@@ -58,7 +58,6 @@ CLI（先进入 `LangChain/`）：
 ```powershell
 .\.venv\Scripts\python.exe -X utf8 -B main.py --help
 .\.venv\Scripts\python.exe -X utf8 -B main.py --question "你的需求"
-.\.venv\Scripts\python.exe -X utf8 -B main.py --task 任务ID --question "后续修改"
 ```
 
 离线检查入口和库读取：
@@ -73,9 +72,9 @@ CLI（先进入 `LangChain/`）：
 ## 5. 交付和故障定位
 
 - 最终工程：`workspace/<project_id>/exports/v<version>/simulation/`。打开整个目录，按 [VS Code 指南](VSCODE_DELIVERY.md) 手动仿真；插件需要单独安装和有效授权。
-- 测试计划：工程 `.hwclaw/verification_plans/<id>/`。不要求每个工程都有计划，只有委派并完成规划才会生成完整结果。
+- 审查报告：`.hwclaw/reviews/<run>/review.md`；计划、复核和运行证据位于该次审查的 `simulation/`。未完成时检查草稿或部分报告。
 - 任务/聊天和具体修订位置见 [目录说明](PROJECT_STRUCTURE.md)、[会话说明](CHAT_HISTORY.md)。
-- 没导出时先看阶段状态、静态检查、编译报告与原始日志；不能只看模型口头回复。自动仿真执行未开放；烧录可通过网页顶部独立入口完成，CLI 为可选入口，均需人工确认且尚未实物验证，见 [烧录指南](FLASHING.md)。
+- 没导出时先看阶段状态、静态检查、编译报告与原始日志。正式网页和 CLI 默认允许 Agent3 自动使用 Wokwi MCP 和截图，可能计费；授权不保证有额度或设备可观测。烧录在网页顶部独立选择工程与设备，准备后点击执行，见 [烧录指南](FLASHING.md)。
 - 外部直接改动受管 `files/` 可能触发版本冲突，不要绕过快照校验。需要手工实验时另用副本，并明确它不再是原始交付。
 
 ## 6. 队友协作

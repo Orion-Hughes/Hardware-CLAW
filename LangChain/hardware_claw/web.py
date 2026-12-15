@@ -2,6 +2,18 @@
 from __future__ import annotations
 
 from typing import Callable, Optional
+from .coordinator.completion import delivery_lines
+
+
+def review_message(data):
+    verdict = data.get("functional_verdict", "unverified")
+    return (f"工程审查报告已生成：整体 `{data['overall']}`，功能结论 `{verdict}`。"
+            + ("已取得仿真观测，结论范围见报告。" if data.get("execution_performed")
+               else "未确认启动仿真；静态判断不代表运行验证。"))
+
+
+def delivery_message(delivery):
+    return "\n\n".join(delivery_lines(delivery))
 
 
 class ToolTimeline:

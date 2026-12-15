@@ -30,7 +30,7 @@
     "constraints": [
       "Wokwi 模型的 I²C 地址为 0x77；同一总线避免地址冲突。",
       "此卡使用 MCU 3.3V 接模型 VCC，模型 3.3V 端是内部 3.3V 电源端，不与 VCC 混用。实物供电与上拉须按模块原理图确认。",
-      "先以实际布线初始化 Wire，再检查驱动 begin() 的返回值；readPressure() 返回 Pa。"
+      "先以实际布线初始化 Wire；HwClawBMP180::read 仅在返回 Ok 时提供本次的气压（Pa）与温度。"
     ],
     "pin_requirements": [
       {
@@ -44,11 +44,9 @@
     ],
     "source_refs": [
       "upstream/wokwi-docs/docs/parts/board-bmp180.md",
-      "upstream/drivers/Adafruit-BMP085-Library/Adafruit_BMP085.h",
+      "drivers/HwClawBMP180/src/HwClawBMP180.h",
       "upstream/platform/arduino-esp32-2.0.17/Wire.h",
-      "upstream/drivers/Adafruit-BMP085-Library/library.properties",
-      "upstream/drivers/Adafruit-BMP085-Library/README.md",
-      "upstream/drivers/Adafruit-BMP085-Library/examples/BMP085test/BMP085test.ino",
+      "drivers/HwClawBMP180/README.md",
       "upstream/wokwi-boards/boards/bmp180/board.json"
     ]
   },
@@ -61,6 +59,10 @@
       "I2C_SCL": "SCL"
     },
     "proposed_attrs": {},
+    "i2c": {
+      "default_address": 119,
+      "source_ref": "upstream/wokwi-docs/docs/parts/board-bmp180.md"
+    },
     "backend": "wokwi",
     "upstream_definition_ref": "upstream/wokwi-diagram-lint/parts/board-bmp180.json",
     "simulation_test": "not_run",
@@ -73,12 +75,16 @@
     "platform_ref": "platforms/esp32_s3_simulation.json",
     "headers": [
       "Wire.h",
-      "Adafruit_BMP085.h"
+      "HwClawBMP180.h"
     ],
     "dependency_properties": [
-      "upstream/drivers/Adafruit-BMP085-Library/library.properties",
-      "upstream/drivers/Adafruit_Sensor/library.properties",
-      "upstream/drivers/Adafruit_BusIO/library.properties"
+      "drivers/HwClawBMP180/library.properties"
+    ],
+    "local_driver_bundles": [
+      {
+        "bundle_ref": "drivers/HwClawBMP180",
+        "bundle_manifest_ref": "drivers/HwClawBMP180/bundle.json"
+      }
     ],
     "simulation_supply_v": 3.3
   },
@@ -99,8 +105,14 @@
     ],
     "api": [
       {
-        "ref": "upstream/drivers/Adafruit-BMP085-Library/Adafruit_BMP085.h",
-        "purpose": "驱动初始化以及温度、气压读取的正式 API。",
+        "ref": "drivers/HwClawBMP180/src/HwClawBMP180.h",
+        "purpose": "随工程导出的读取 API；返回当前采样状态及数据。",
+        "read_when": "implementation",
+        "load": "essential"
+      },
+      {
+        "ref": "drivers/HwClawBMP180/README.md",
+        "purpose": "总线初始化、读数单位、错误和重试约定。",
         "read_when": "implementation",
         "load": "essential"
       },
@@ -108,28 +120,16 @@
         "ref": "upstream/platform/arduino-esp32-2.0.17/Wire.h",
         "purpose": "当前框架 I²C API 声明。",
         "read_when": "implementation",
-        "load": "essential"
-      },
-      {
-        "ref": "upstream/drivers/Adafruit-BMP085-Library/library.properties",
-        "purpose": "驱动维护者发布的库名、版本、架构和依赖。",
-        "read_when": "dependency_selection",
-        "load": "reference"
-      },
-      {
-        "ref": "upstream/drivers/Adafruit-BMP085-Library/README.md",
-        "purpose": "驱动说明和许可。",
-        "read_when": "implementation",
-        "load": "reference"
-      },
-      {
-        "ref": "upstream/drivers/Adafruit-BMP085-Library/examples/BMP085test/BMP085test.ino",
-        "purpose": "上游读数示例；GPIO 以实际连接为准。",
-        "read_when": "example_needed",
         "load": "reference"
       }
     ],
     "guidance": [
+      {
+        "ref": "guidance/bmp180-read-validity.md",
+        "purpose": "驱动气压返回值与 I²C 失败证据的适用边界。",
+        "read_when": "implementation",
+        "load": "essential"
+      },
       {
         "ref": "guidance/usage-boundaries.md",
         "purpose": "说明仿真与实物的适用范围及引脚映射。",

@@ -1,218 +1,304 @@
-"""FTA-style fixed planning pipeline. No simulator or build tools are imported/called."""
+"""Tool-driven whole-project engineering review and optional legacy test planner."""
 import asyncio
 import json
 import time
 import uuid
 from pathlib import Path
-from langchain_core.messages import HumanMessage, SystemMessage
-from pydantic import ValidationError
+from langchain.agents import create_agent
+from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitMiddleware
+from langchain_core.messages import HumanMessage
+from langchain.agents.middleware.types import hook_config
 from .. import limits
-from ..contracts.verification import (Requirements, TestPlan, Timeline, check_requirements,
-                                       check_plan, compile_timeline)
 from ..coordinator.contracts import StageResult
 from ..coordinator.store import WorkflowError
-from ..projects.service import atomic_json, digest
-from .verification_context import planning_context, project_identity
+from ..projects.service import atomic_json
+from ..validation.files import strict_json
+from ..tools.verification_tools import make_verification_tools
+from .common import StageTrace
+from .verification_context import planning_context
+from .verification_records import render_plan, validate_saved_plan
+from .verification_workbench import VerificationWorkbench
+from .review_closeout import BUDGET_STOPS, write_partial_review
 
 ROOT = Path(__file__).resolve().parents[2]
 SIMULATION_EXECUTION_ENABLED = False
 
 
 def parse_json(raw):
+    """Compatibility parser for existing recorded JSON artifacts; rejects duplicate keys."""
     text = raw.strip()
-    if text.startswith('```') and text.endswith('```'):
-        text = '\n'.join(text.splitlines()[1:-1])
-    return json.loads(text, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(f'非法JSON数值:{x}')))
+    if text.startswith("```") and text.endswith("```"):
+        text = "\n".join(text.splitlines()[1:-1])
+    return strict_json(text)
 
 
-class Planner:
-    def __init__(self, coordinator, model, folder, emit=None):
-        self.coordinator, self.model, self.folder, self.emit = coordinator, model, folder, emit
-        self.calls, self.usage, self.rounds = 0, [], []
-        self.started = time.monotonic()
+class VerificationTrace(StageTrace):
+    def __init__(self, coordinator, folder):
+        super().__init__(coordinator, role="verification", report_name="__no_report_tool__")
+        self.folder = folder
+
+    def record_message(self, msg):
+        super().record_message(msg)
+        if msg.usage_metadata is None:
+            self.coordinator.stop_model_calls(WorkflowError("USAGE_MISSING", "提供方未返回用量，停止后续模型和业务工具调用。"))
+        if sum(u.get("total_tokens", 0) for u in self.usage if u) >= limits.VERIFICATION_TOTAL_TOKENS:
+            self.coordinator.stop_model_calls(WorkflowError("VERIFICATION_TOKEN_BUDGET", "验收阶段已报告token达到上限。"))
 
     def metrics(self):
-        return {'role':'verification', 'api_attempts':self.calls,'model_responses':len(self.usage),
-            'elapsed_seconds':round(time.monotonic()-self.started,3),'usage':self.usage,
-            'input_tokens_reported':sum(u.get('input_tokens',0) for u in self.usage if u),
-            'output_tokens_reported':sum(u.get('output_tokens',0) for u in self.usage if u),
-            'tokens_reported':sum(u.get('total_tokens',0) for u in self.usage if u),
-            'usage_complete':len(self.usage)==self.calls and all(u is not None for u in self.usage),
-            'tool_calls':0}
+        return super().metrics() | {
+            "tool_requests": sum(len(e.get("tool_calls", [])) for e in self.events if e["kind"] == "model"),
+            "tool_schema_rejections": sum(e["kind"] == "tool_validation_feedback" for e in self.events),
+            "responses_with_reported_usage": sum(u is not None for u in self.usage),
+            "missing_usage_responses": sum(u is None for u in self.usage),
+            "resource_batches": sum(e["kind"] == "tool" and e.get("name") == "read_verification_resources"
+                                    for e in self.events),
+            "resource_text_characters": sum(e["result"].get("data", {}).get("text_characters", 0)
+                for e in self.events if e["kind"] == "tool" and e.get("name") == "read_verification_resources"),
+        }
 
-    def budget(self):
+    async def awrap_model_call(self, request, handler):
         self.coordinator.check_budget()
-        if self.metrics()['tokens_reported'] >= limits.VERIFICATION_TOTAL_TOKENS or self.calls >= limits.VERIFICATION_MODEL_CALLS:
-            exc = WorkflowError('VERIFICATION_BUDGET','规划已达预算，保留候选，不继续调用')
-            self.coordinator.stop_model_calls(exc)
-            raise exc
-
-    async def ask(self, step, key, schema, context, validate):
-        instruction = (ROOT/'prompts/verification'/f'{step}.md').read_text('utf8')
-        example = (ROOT/'templates/verification'/f'{step}.json').read_text('utf8')
-        schema_text = json.dumps(schema.model_json_schema(),ensure_ascii=False)
-        system = instruction+'\n输出Schema:\n'+schema_text+'\n格式示例(占位通道必须替换):\n'+example
-        previous, errors = None, None
-        for attempt in range(1,4):
-            self.budget()
-            payload = {'input':context}
-            if errors is not None:
-                payload['correction'] = {'previous_candidate':previous,'all_errors':errors,
-                                         'instruction':'只修正当前候选，返回完整修正JSON。'}
-            body = json.dumps(payload,ensure_ascii=False)
-            self.calls += 1
-            number = self.calls
-            request = {'step':step,'key':key,'attempt':attempt,
-                'messages':[{'role':'system','content':system},{'role':'user','content':body}],
-                'response_format':{'type':'json_object'},'tools':[],
-                'characters':{'instruction':len(instruction),'schema':len(schema_text),'example':len(example),
-                    'context':len(json.dumps(context,ensure_ascii=False)),
-                    'correction':len(json.dumps(payload.get('correction',{}),ensure_ascii=False)),
-                    'system':len(system),'user':len(body)}}
-            atomic_json(self.folder/f'request-{number:03d}.json',request)
-            start = time.monotonic()
-            try:
-                response = await self.model.bind(response_format={'type':'json_object'}).ainvoke(
-                    [SystemMessage(content=system),HumanMessage(content=body)])
-            except Exception as exc:
-                atomic_json(self.folder/f'response-{number:03d}.json',
-                    {'error_type':type(exc).__name__,'usage':None,'elapsed_seconds':time.monotonic()-start})
-                raise WorkflowError('MODEL_REQUEST_FAILED',f'模型请求失败:{type(exc).__name__}；请求已保留') from exc
-            usage = dict(response.usage_metadata) if response.usage_metadata else None
-            self.usage.append(usage)
-            self.coordinator.record_usage(usage,role='verification')
-            raw = response.content
-            record = {'step':step,'key':key,'attempt':attempt,'round':number,
-                'content':raw,'usage':usage,'response_metadata':response.response_metadata,
-                'elapsed_seconds':round(time.monotonic()-start,3),'characters':request['characters']}
-            self.rounds.append(record)
-            atomic_json(self.folder/f'response-{number:03d}.json',record)
-            if self.emit: await self.emit('planning_response',{k:v for k,v in record.items() if k not in {'content','response_metadata'}})
-            if usage is None:
-                exc = WorkflowError('USAGE_MISSING','提供方未返回用量，保留响应并停止后续付费调用')
-                self.coordinator.stop_model_calls(exc)
-                raise exc
-            previous = raw
-            try:
-                if not isinstance(raw,str): raise ValueError('需要JSON文本响应')
-                candidate = parse_json(raw)
-                value = schema.model_validate(candidate)
-                validate(value)
-                atomic_json(self.folder/f'{key}.json',value.model_dump())
-                return value
-            except (ValueError,TypeError) as exc:
-                errors = exc.errors(include_input=False,include_context=False,include_url=False) if isinstance(exc,ValidationError) else [str(exc)]
-                atomic_json(self.folder/f'errors-{number:03d}.json',{'errors':errors,'candidate':raw})
-        raise WorkflowError('PLAN_INVALID',f'{key}三次提交仍未通过:{errors}')
+        number = self.attempts + 1
+        messages = ([request.system_message] if request.system_message else []) + list(request.messages)
+        atomic_json(self.folder / f"request-{number:03d}.json", {
+            "messages": [m.model_dump(mode="json") for m in messages],
+            "tools": [{"name": t.name, "schema": t.args_schema.model_json_schema()}
+                      if hasattr(t, "args_schema") else t for t in request.tools],
+            "message_characters": sum(len(json.dumps(m.model_dump(mode="json"), ensure_ascii=False)) for m in messages),
+        })
+        before, started = len(self.events), time.monotonic()
+        try:
+            return await super().awrap_model_call(request, handler)
+        finally:
+            atomic_json(self.folder / f"response-{number:03d}.json", {
+                "events": self.events[before:], "elapsed_seconds": round(time.monotonic() - started, 3),
+            })
 
 
-def render_plan(record):
-    lines = ['# 仿真计划（未执行）','',f"工程：{record['project_id']}，版本：{record['project_version']}",
-             '', '仅生成和静态校验计划；未编译、未仿真、未自动判定功能。',
-             '仿真执行归属verification阶段；当前执行模块未启用。',
-             'at_ms为宿主相对调度时间，不是精确仿真时间；expected为文字判据，不是已实现的自动断言。', '', '## 需求']
-    for r in record['requirements']: lines.append(f"- {r['id']}：{r['description']}（原文行{r['source_line']}）")
-    for scenario,timeline,compiled in zip(record['test_plan'],record['timelines'],record['compiled']):
-        lines.extend(['',f"## {scenario['test_id']}：{scenario['reason']}",
-            '关联需求：'+', '.join(scenario['requirement_ids']), '预期：'+scenario['expected_observable'],
-            '', '|计划时间 ms|动作|通道|值|观察预期|','|---:|---|---|---|---|'])
-        for e in timeline['events']:
-            cells=[e['at_ms'],e['action'],e['channel'],json.dumps(e.get('value'),ensure_ascii=False),e.get('expected') or '']
-            lines.append('| '+' | '.join(str(c).replace('|','\\|').replace('\n','<br>') for c in cells)+' |')
-        lines.extend(['',f"程序转换：{len(compiled['actions'])}个MCP/等待操作，{len(compiled['observations'])}个采证点；每例独立会话。"])
-    lines.extend(['','## 无法覆盖或需人工判断的部分'])
-    lines.extend('- '+', '.join(g['requirement_ids'])+'：'+g['reason'] for g in record['gaps'])
-    lines.extend(['','完整操作参数见同目录plan.json；逐轮请求、响应和校验错误保留。'])
-    return '\n'.join(lines)+'\n'
-
-
-class VerificationExecutor:
+class VerificationPlanningExecutor:
     planning_only = True
 
-    def __init__(self,model,coordinator,emit=None):
-        self.model,self.coordinator,self.emit = model,coordinator,emit
+    def __init__(self, model, coordinator, emit=None):
+        self.model, self.coordinator, self.emit = model, coordinator, emit
 
-    async def __call__(self,request):
+    async def __call__(self, request):
         c = self.coordinator
         ident = uuid.uuid4().hex
-        folder = c.project.meta/'verification_plans'/ident
-        folder.mkdir(parents=True,exist_ok=False)
-        planner = Planner(c,self.model,folder,self.emit)
-        report, context, error = None, None, None
-        if self.emit: await self.emit('stage_start',{'stage':'verification','mode':'fta_planning_only','run_id':ident})
+        folder = c.project.meta / "verification_plans" / ident
+        folder.mkdir(parents=True, exist_ok=False)
+        trace = VerificationTrace(c, folder)
+        workbench, error, report = None, None, None
+        if self.emit:
+            await self.emit("stage_start", {"stage": "verification", "mode": "tool_planning_only", "run_id": ident})
         try:
             async with asyncio.timeout(limits.VERIFICATION_TIMEOUT_SECONDS):
-                context = planning_context(c,request)
-                atomic_json(folder/'context.json',context)
-                numbered = '\n'.join(f'{i}: {line}' for i,line in enumerate(context['spec_lines'],1))
-                reqs = await planner.ask('requirements','requirements',Requirements,
-                    {'spec_text':numbered,'planning_request':context['planning_request']},
-                    lambda v:check_requirements(v,context['spec_lines']))
-                shared = {k:context[k] for k in ('io_map','constraints','documents','project_files','source_gaps','planning_request')}
-                shared['original_spec'] = numbered
-                plan = await planner.ask('plan','test_plan',TestPlan,
-                    {**shared,'requirements':reqs.model_dump()['requirements']},
-                    lambda v:check_plan(v,reqs,context['io_map']))
-                timelines,compiled = [],[]
-                for scenario in plan.test_plan:
-                    relevant = [r.model_dump() for r in reqs.requirements if r.id in scenario.requirement_ids]
-                    timeline = await planner.ask('timeline',f'timeline-{scenario.test_id}',Timeline,
-                        {**shared,'requirements':relevant,'scenario':scenario.model_dump()},
-                        lambda v:compile_timeline(v,scenario,context['io_map']))
-                    timelines.append(timeline.model_dump())
-                    compiled.append(compile_timeline(timeline,scenario,context['io_map']))
-                if project_identity(c.project)!=context['project_identity']:
-                    raise WorkflowError('STALE_PLAN','工程已变化，旧输入不定稿')
-                record = {'run_id':ident,'kind':'verification_plan','stage_run_id':request['run_id'],
-                    'project_id':c.project.id,'project_version':context['project_version'],
-                    'project_identity':context['project_identity'],'execution_performed':False,
-                    'simulation_execution_enabled':SIMULATION_EXECUTION_ENABLED,
-                    'status':'planned_with_gaps' if plan.gaps else 'planned',
-                    **reqs.model_dump(),**plan.model_dump(),'timelines':timelines,'compiled':compiled}
-                record['plan_sha256'] = digest(json.dumps(record,ensure_ascii=False,sort_keys=True))
-                atomic_json(folder/'plan.json',record)
-                (folder/'plan.md').write_text(render_plan(record),encoding='utf8',newline='\n')
-                with c.store.connect() as con: c.store.save_record(con,c.task_id,record)
-                report = StageResult(status='completed' if compiled else 'blocked',
-                    summary=f'FTA规划完成：{len(compiled)}场景，{len(plan.gaps)}覆盖缺口；未执行仿真或功能验收。',
-                    project_version=context['project_version'],verification_plan_ref=ident,
-                    blockers=[] if compiled else ['NO_EXECUTABLE_SCENARIOS'],
-                    decisions=[str(folder/'plan.md')])
-                if self.emit: await self.emit('verification_plan',{'path':str(folder/'plan.md'),'plan_ref':ident,
-                    'execution_performed':False,'cases':len(compiled),'gaps':len(plan.gaps)})
+                context = planning_context(c, request, enforce_size_limit=False)
+                atomic_json(folder / "context.json", context)
+                atomic_json(folder / "input-checks.json", context["input_checks"])
+                workbench = VerificationWorkbench(c, request, folder, context)
+                tools = make_verification_tools(workbench, trace)
+                prompt = (ROOT / "prompts/verification.md").read_text("utf8")
+                graph = create_agent(self.model, tools=tools, system_prompt=prompt,
+                    middleware=[trace,
+                        ModelCallLimitMiddleware(run_limit=limits.VERIFICATION_MODEL_CALLS, exit_behavior="error"),
+                        ToolCallLimitMiddleware(run_limit=limits.VERIFICATION_TOOL_CALLS, exit_behavior="error")])
+                bootstrap = {k: request.get(k) for k in ("objective", "user_request", "project_id", "expected_project_version")}
+                bootstrap["mode"] = "planning_only; inspect_project一次获取需求与能力，再按需批量读取资料"
+                await graph.ainvoke({"messages": [HumanMessage(content=json.dumps(bootstrap, ensure_ascii=False))]},
+                                    config={"recursion_limit": limits.VERIFICATION_GRAPH_STEPS})
+                c.check_budget()
+                workbench.guard()
+                if workbench.record is None:
+                    raise WorkflowError("PLAN_NOT_SUBMITTED", "Agent未通过submit_review提交有效计划，保留草稿与工具错误。")
+                record = workbench.record
+                report = StageResult(status="completed", summary=(
+                    f"工具驱动规划完成：{len(record['compiled'])}用例，{len(record['gaps'])}覆盖缺口；未仿真、未验收。"),
+                    project_version=context["project_version"], verification_plan_ref=ident,
+                    decisions=[str(folder / "plan.md")])
+                if self.emit:
+                    await self.emit("verification_plan", {"path": str(folder / "plan.md"), "plan_ref": ident,
+                        "execution_performed": False, "cases": len(record["compiled"]), "gaps": len(record["gaps"])})
         except asyncio.CancelledError:
-            error='CANCELLED'; report=StageResult(status='cancelled',summary='规划取消；已保存请求与候选，未仿真。')
+            error = "CANCELLED"
+            report = StageResult(status="cancelled", summary="验收规划已取消，草稿和证据保留。")
             raise
         except Exception as exc:
-            error=getattr(exc,'code',type(exc).__name__)
-            report=StageResult(status='blocked',summary=f'规划未完成：{error}；保留所有中间结果，未仿真。',blockers=[error])
-            atomic_json(folder/'failure.json',{'code':error,'message':str(exc)})
+            stop = c.model_stop_reason
+            error = stop.code if stop is not None else getattr(exc, "code", type(exc).__name__)
+            report = StageResult(status="blocked", summary=f"工具驱动规划未完成：{error}；未执行仿真。",
+                                 blockers=[error])
+            atomic_json(folder / "failure.json", {"code": error, "message": str(exc)})
         finally:
-            report=report or StageResult(status='failed',summary='规划未完成')
-            detail_id=uuid.uuid4().hex
-            report.detail_ref=detail_id
-            detail={'run_id':detail_id,'kind':'verification_detail','stage_run_id':request['run_id'],
-                'path':str(folder),'metrics':planner.metrics(),'rounds':planner.rounds,'error_code':error}
-            atomic_json(folder/'metrics.json',detail['metrics'])
-            with c.store.connect() as con: c.store.save_record(con,c.task_id,detail)
-            if self.emit: await self.emit('stage_summary',detail['metrics']|{'status':report.status,'detail_ref':detail_id})
+            metrics = trace.metrics()
+            atomic_json(folder / "metrics.json", metrics)
+            atomic_json(folder / "events.json", trace.events)
+            report = report or StageResult(status="failed", summary="未返回规划结果。")
+            detail_id = uuid.uuid4().hex
+            report.detail_ref = detail_id
+            detail = {"run_id": detail_id, "kind": "verification_detail",
+                      "stage_run_id": request["run_id"], "path": str(folder),
+                      "mode": "tool_agent", "metrics": metrics, "events": trace.events, "error_code": error}
+            with c.store.connect() as con:
+                c.store.save_record(con, c.task_id, detail)
+            if self.emit:
+                await self.emit("stage_summary", metrics | {"status": report.status, "detail_ref": detail_id})
         return report.model_dump()
 
 
-def validate_saved_plan(coordinator,ref):
-    record=coordinator.store.record(coordinator.task_id,ref)
-    payload={k:v for k,v in record.items() if k!='plan_sha256'}
-    if (record.get('kind')!='verification_plan' or record.get('execution_performed') is not False
-        or record.get('stage_run_id')!=coordinator.store.load(coordinator.task_id)['active_run']
-        or record.get('project_identity')!=project_identity(coordinator.project)
-        or not record.get('compiled')
-        or record.get('plan_sha256')!=digest(json.dumps(payload,ensure_ascii=False,sort_keys=True))):
-        raise WorkflowError('UNPROVEN_COMPLETION','缺少本次当前工程的有效规划记录')
-    return record
+class ProjectReviewTrace(VerificationTrace):
+    def __init__(self, coordinator, folder, workbench):
+        super().__init__(coordinator, folder)
+        self.workbench = workbench
+
+    async def awrap_model_call(self, request, handler):
+        if self.attempts >= limits.VERIFICATION_MODEL_CALLS:
+            raise WorkflowError("REVIEW_STAGE_LIMIT", "审查及独立复核共用的模型调用额度已用尽。")
+        number = self.attempts + 1
+        response = await super().awrap_model_call(request, handler)
+        self.workbench.simulation.confirm_image_inputs(request.messages, number)
+        return response
+
+    @hook_config(can_jump_to=["end"])
+    async def abefore_model(self, state, runtime):
+        if self.workbench.record is not None:
+            return {"jump_to": "end"}
+
+    def metrics(self):
+        metrics = super().metrics()
+        metrics["resource_batches"] = sum(
+            e["kind"] == "tool" and e.get("name") == "read_review_resources" for e in self.events)
+        metrics["resource_text_characters"] = sum(e["result"].get("data", {}).get("text_characters", 0)
+            for e in self.events if e["kind"] == "tool" and e.get("name") == "read_review_resources")
+        metrics["images_delivered"] = len(self.workbench.simulation.image_deliveries)
+        return metrics
+
+    def finish_at_budget(self, error):
+        """Finalize a valid current draft only if no pending change or experiment is discarded."""
+        from ..contracts.project_review import SubmitProjectReviewInput
+        from pydantic import ValidationError
+        bench, c = self.workbench, self.coordinator
+        if error.code not in BUDGET_STOPS:
+            return False
+        state = c.store.load(c.task_id)
+        if (state["active_run"] != bench.request["run_id"] or state["project_id"] != bench.context["project_id"]
+                or state["usage"]["missing_usage_responses"] or bench.simulation.active is not None
+                or bench.static_screening or not any(e.get("node") == "functional"
+                    for e in self.events if e["kind"] == "review_node_start")):
+            return False
+        bench.guard_revision(writing=bench.record is None)
+        if bench.record is None:
+            last = next((e for e in reversed(self.events) if e["kind"] == "model"), {})
+            calls = last.get("tool_calls", [])
+            if last.get("invalid_tool_calls"):
+                return False
+            if len(calls) == 1 and calls[0]["name"] == "submit_project_review":
+                try:
+                    summary = SubmitProjectReviewInput.model_validate(calls[0]["args"]).summary
+                except ValidationError:
+                    return False
+            elif all(call["name"] in {"inspect_project", "read_review_resources", "check_project_review"}
+                     for call in calls):
+                summary = "达到预算；程序按已登记的审查项生成终稿，未追加观测或修改。"
+            else:
+                return False
+            if not bench.check()["valid"]:
+                return False
+            bench.submit(summary)
+        self.events.append({"kind": "budget_closeout", "code": error.code,
+                            "review_report_ref": bench.record["run_id"], "extra_model_calls": 0})
+        return True
 
 
-def attach_verification(coordinator,model,emit=None):
-    if coordinator.executors.get('verification') is None or isinstance(coordinator.executors['verification'],VerificationExecutor):
-        if 'max_tokens' in getattr(type(model), 'model_fields', {}):
-            model=model.model_copy(update={'max_tokens':limits.VERIFICATION_OUTPUT_TOKENS})
-        coordinator.executors['verification']=VerificationExecutor(model,coordinator,emit)
+class VerificationExecutor:
+    """Agent3 reviews engineering and scoped runtime evidence; never edits source."""
+    review_only = True
+    planning_only = False
+
+    def __init__(self, model, coordinator, emit=None, *, simulation_policy=None):
+        from .review_simulation import SimulationPolicy
+        self.model, self.coordinator, self.emit = model, coordinator, emit
+        self.simulation_policy = simulation_policy or SimulationPolicy()
+
+    async def __call__(self, request):
+        from .project_review_context import review_context
+        from .project_review_workbench import ProjectReviewWorkbench
+        from .review_graph import review_graph
+        c = self.coordinator
+        folder = c.project.meta / "reviews" / uuid.uuid4().hex
+        folder.mkdir(parents=True, exist_ok=False)
+        trace, error, report, bench = VerificationTrace(c, folder), None, None, None
+        partial = None
+        try:
+            if self.emit:
+                await self.emit("stage_start", {"stage": "verification", "mode": "project_review", "run_id": folder.name})
+            async with asyncio.timeout(limits.VERIFICATION_TIMEOUT_SECONDS):
+                context = review_context(c, request)
+                atomic_json(folder / "context.json", context)
+                atomic_json(folder / "input-checks.json", context["input_checks"])
+                policy = self.simulation_policy
+                if followup := request.get("evidence_followup"):
+                    from dataclasses import replace
+                    policy = replace(policy, max_sessions=min(policy.max_sessions, followup["sessions_remaining"]))
+                bench = ProjectReviewWorkbench(c, request, folder, context, simulation_policy=policy)
+                trace = ProjectReviewTrace(c, folder, bench)
+                graph = review_graph(self.model, bench, trace, request, (ROOT / "prompts/project_review.md").read_text("utf8"))
+                try:
+                    await graph.ainvoke({})
+                    bench.guard()
+                except WorkflowError as exc:
+                    if not trace.finish_at_budget(exc):
+                        raise
+                if bench.record is None:
+                    raise WorkflowError("REVIEW_NOT_SUBMITTED", "未提交完整工程审查，保留原始草稿与错误。")
+                record = bench.record
+                report = StageResult(status="completed", project_version=context["project_version"],
+                    review_report_ref=folder.name, summary=(
+                        f"工程审查完成；整体{record['result']['overall']}，功能{record['result']['functional_verdict']}；"
+                        f"{len(record['items'])}项、{len(record['repair_requests'])}项工程修改建议。"
+                        + ("已取得仿真观测，结论范围见报告。" if record["execution_performed"] else "未确认启动仿真。")),
+                    decisions=[str(folder / "review.md"), str(folder / "repair-requests.json")])
+                if self.emit:
+                    await self.emit("verification_review", {"path": str(folder / "review.md"),
+                        "review_ref": folder.name, "overall": record["result"]["overall"],
+                        "functional_verdict": record["result"]["functional_verdict"],
+                        "counts": record["result"]["counts"], "execution_performed": record["execution_performed"]})
+        except asyncio.CancelledError:
+            error = "CANCELLED"
+            report = StageResult(status="cancelled", summary="工程审查已取消，草稿和证据保留。")
+            raise
+        except Exception as exc:
+            error = getattr(c.model_stop_reason, "code", None) or getattr(exc, "code", type(exc).__name__)
+            atomic_json(folder / "failure.json", {"code": error, "message": str(exc)})
+            observed = bench is not None and bench.simulation.execution_performed
+            if error in BUDGET_STOPS:
+                partial = write_partial_review(folder, request["project_id"], request["expected_project_version"],
+                                               error, trace.events)
+            report = StageResult(status="blocked", summary=f"工程审查未完成：{error}；未改工程；"
+                                 + ("已取得仿真观测，证据保留。" if observed else "未确认启动仿真，执行记录保留。"),
+                                 decisions=[partial["path"]] if partial else [],
+                                 blockers=[error])
+        finally:
+            metrics = trace.metrics()
+            atomic_json(folder / "metrics.json", metrics)
+            atomic_json(folder / "events.json", trace.events)
+            report = report or StageResult(status="failed", summary="工程审查没有返回报告。")
+            ident = uuid.uuid4().hex
+            report.detail_ref = ident
+            with c.store.connect() as con:
+                c.store.save_record(con, c.task_id, {"run_id": ident, "kind": "verification_detail",
+                    "stage_run_id": request["run_id"], "path": str(folder), "mode": "project_review",
+                    "metrics": metrics, "events": trace.events, "error_code": error, "partial_review": partial})
+            if self.emit:
+                await self.emit("stage_summary", metrics | {"status": report.status, "detail_ref": ident,
+                                                           "partial_review": partial})
+        return report.model_dump()
+
+
+def attach_verification(coordinator, model, emit=None):
+    if coordinator.executors.get("verification") is None or isinstance(coordinator.executors["verification"], VerificationExecutor):
+        policy = coordinator.simulation_policy
+        if policy is None:
+            policy = getattr(coordinator.executors.get("verification"), "simulation_policy", None)
+        if "max_tokens" in getattr(type(model), "model_fields", {}):
+            model = model.model_copy(update={"max_tokens": limits.VERIFICATION_OUTPUT_TOKENS})
+        coordinator.executors["verification"] = VerificationExecutor(model, coordinator, emit, simulation_policy=policy)

@@ -35,7 +35,8 @@ def make_coordinator_tools(coordinator):
     @tool(args_schema=RunStageInput)
     async def run_stage(stage: str, objective: str, expected_task_version: int,
                         input_refs: list[str] | None = None, expected_project_version: int | None = None,
-                        repair_from: str | None = None) -> dict:
+                        repair_from: str | None = None, generation_mode: str | None = None,
+                        review_from: str | None = None) -> dict:
         """Delegate a bounded task to selection, generation or verification.
 
         Only host-installed executors can run; there is no arbitrary spawn or prompt editing.
@@ -44,10 +45,14 @@ def make_coordinator_tools(coordinator):
         implementation is absent: report it and stop retrying. A returned report alone
         never proves hardware acceptance. Calls for the same task must be sequential.
         For a diagnosed current generation failure, use repair_from with its handoff ID.
+        Existing-project edits use generation_mode=modify. To repair Agent3 findings,
+        the main agent supplies review_from=completed verification handoff ID.
+        Children never call each other; the host binds the report to the project revision.
         """
         try:
             data = await coordinator.run_stage(stage, objective, expected_task_version, input_refs, expected_project_version,
-                                               repair_from=repair_from)
+                                               repair_from=repair_from, generation_mode=generation_mode,
+                                               review_from=review_from)
             return {'execution_status': 'error' if data['error_code'] else 'ok',
                     'error_code': data['error_code'], 'data': data}
         except (WorkflowError, ProjectError) as exc:

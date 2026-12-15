@@ -62,6 +62,8 @@
     "source_refs": [
       "upstream/models/chip-st7789/docs/README.md",
       "upstream/models/chip-st7789/src/main.c",
+      "upstream/drivers/Adafruit-ST7735-Library/Adafruit_ST7789.cpp",
+      "upstream/wokwi-docs/docs/diagram-format.md",
       "upstream/wokwi-boards/boards/st7789/board.json",
       "upstream/drivers/Adafruit-ST7735-Library/Adafruit_ST7789.h",
       "upstream/drivers/Adafruit-ST7735-Library/library.properties",
@@ -128,6 +130,12 @@
   "documents": {
     "simulation": [
       {
+        "ref": "upstream/wokwi-docs/docs/diagram-format.md",
+        "purpose": "Wokwi 官方部件摆放字段：top/left位置、顶层rotate角度；不等于驱动旋转。",
+        "read_when": "orientation_details",
+        "load": "reference"
+      },
+      {
         "ref": "upstream/models/chip-st7789/docs/README.md",
         "purpose": "Wokwi 模型端点、属性与仿真行为。",
         "read_when": "wiring",
@@ -147,6 +155,30 @@
       }
     ],
     "api": [
+      {
+        "ref": "drivers/HwClawGraphics/src/HwClawGraphics.h",
+        "purpose": "本地绘图库正式API：拥有缓冲的构造、自动分块render、坐标、错误与诊断类型；使用前核对声明。",
+        "read_when": "implementation",
+        "load": "essential"
+      },
+      {
+        "ref": "drivers/HwClawGraphics/src/HwClawGraphics.cpp",
+        "purpose": "本地绘图库实现：GFXcanvas16分配、图元裁剪和错误反馈；诊断时定向读取。",
+        "read_when": "graphics_diagnosis",
+        "load": "reference"
+      },
+      {
+        "ref": "drivers/HwClawGraphics/src/HwClawSpiBitmap.h",
+        "purpose": "硬件SPI矩形批量提交适配器的正式接口与实现。",
+        "read_when": "graphics_diagnosis",
+        "load": "reference"
+      },
+      {
+        "ref": "upstream/drivers/Adafruit-ST7735-Library/Adafruit_ST7789.cpp",
+        "purpose": "正式驱动实现：init默认旋转、MADCTL方向位和不同尺寸的地址偏移；需要核对方向时续读。",
+        "read_when": "orientation_details",
+        "load": "reference"
+      },
       {
         "ref": "upstream/drivers/Adafruit-ST7735-Library/Adafruit_ST7789.h",
         "purpose": "正式 API：参数、类型与方法声明。",
@@ -229,9 +261,27 @@
     "guidance": [
       {
         "ref": "drivers/HwClawGraphics/README.md",
-        "purpose": "本地绘图库 API、硬件 SPI 提交和局部刷新规则，供不同显示应用复用。",
+        "purpose": "绘图库使用说明：缓冲、自动分块、文字组件、坐标与错误反馈；正式接口以登记的头文件为准。",
         "read_when": "implementation",
         "load": "essential"
+      },
+      {
+        "ref": "guidance/hwclaw-graphics.md",
+        "purpose": "本卡登记绘图库的应用契约：首帧与局部刷新、文字区域、坐标转换、状态快照和错误处理；不向无关工程全局加载。",
+        "read_when": "implementation",
+        "load": "essential"
+      },
+      {
+        "ref": "drivers/HwClawGraphics/components/text-and-status.md",
+        "purpose": "组件指引：多行文字、独占字段、状态栏与长短文本刷新。使用HwClawGraphics实现相关组件时定向补读。",
+        "read_when": "implementation",
+        "load": "reference"
+      },
+      {
+        "ref": "drivers/HwClawGraphics/components/progress-and-clock.md",
+        "purpose": "组件指引：进度条绘制及回退清理、格式化数字时钟与局部更新。使用HwClawGraphics实现相关组件时定向补读。",
+        "read_when": "implementation",
+        "load": "reference"
       },
       {
         "ref": "guidance/usage-boundaries.md",
@@ -241,8 +291,8 @@
       },
       {
         "ref": "guidance/st7789.md",
-        "purpose": "采购屏与仿真模型的尺寸差异；不提供未验证修复参数。",
-        "read_when": "before_selection",
+        "purpose": "模型限定的初始化与显示方向、diagram摆放和framebuffer截图区别、实物尺寸边界；实现前必读。",
+        "read_when": "before_implementation",
         "load": "essential"
       }
     ]

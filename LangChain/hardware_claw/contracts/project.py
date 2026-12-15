@@ -34,7 +34,8 @@ class Design(StrictModel):
         description="仅列外设实例，不含主板；无外设时为空。每个instance_id唯一且不能为mcu。")
     connections: list[Connection] = Field(max_length=limits.CONNECTIONS,
         description="完整信号与电源连线；使用mcu及components中的实例ID，端点来自所选Wokwi模型。")
-    dependencies: list[Dependency] = Field(max_length=limits.DEPENDENCIES)
+    dependencies: list[Dependency] = Field(max_length=limits.DEPENDENCIES,
+        description="vscode建议传空列表：宿主按硬件快照补全并去重固定远程库，拒绝冲突。local_bundle不填入此字段。")
     assumptions: list[str] = Field(max_length=20)
     pin_defines: dict[str, int] = Field(default_factory=dict, description="源码需显式定义的GPIO常量名称与整数引脚编号；检查器只验证简单整数定义。")
 

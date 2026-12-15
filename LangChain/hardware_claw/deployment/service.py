@@ -1,7 +1,7 @@
-"""Host-only, two-step upload. Preparing plans never opens a serial port.
+"""Host-only firmware deployment. Preparing plans never opens a serial port.
 
-The model has no execute/upload tool. A human selects a port and confirms the
-exact saved plan through the host UI or CLI; execution is single-use and logged.
+The model has no execute/upload tool. A user selects a port and explicitly
+executes the bound plan once. No repeated hardware-review attestations.
 """
 import asyncio
 import hmac
@@ -94,10 +94,8 @@ def command_for(folder, port):
     return args
 
 
-def prepare_upload(project, expected_version, *, port=None, board=None, hardware_reviewed=False):
+def prepare_upload(project, expected_version, *, port=None, board=None):
     """Save immutable input identity and a preview, not a hardware action."""
-    if type(hardware_reviewed) is not bool:
-        fail("INVALID_ARGUMENT", "hardware_reviewed 必须由用户显式确认。")
     if board is not None and board != PROFILE["board"]:
         fail("UPLOAD_BOARD_MISMATCH", "用户选择的目标板与当前构建板不一致，请先配置对应平台并重新生成/编译。")
     ports = list_ports()
@@ -118,21 +116,19 @@ def prepare_upload(project, expected_version, *, port=None, board=None, hardware
             blockers.append("请选择系统中存在的 COM 串口；不会自动选择。")
         if board is None:
             blockers.append("请确认目标构建板 esp32-s3-devkitc-1；采购名称不等于实际构建配置。")
-        if not hardware_reviewed:
-            blockers.append("请人工核对实物 Flash/供电/接线/屏幕尺寸和现有数据覆盖风险。")
         ready = not blockers
         token = secrets.token_hex(8) if ready else None
         plan = {
-            "schema_version": 1, "plan_id": ident, "project_id": project.id, "version": expected_version,
+            "schema_version": 2, "plan_id": ident, "project_id": project.id, "version": expected_version,
             "created_at": time.time(), "expires_at": time.time() + limits.UPLOAD_PLAN_SECONDS,
             "source_sha256": build["source_sha256"], "build_attempt": build["attempt"],
             "profile": require_profile(state), "images": upload["images"],
-            "port": selected, "board_confirmed": board, "hardware_reviewed": hardware_reviewed,
+            "port": selected, "board_confirmed": board,
             "tool": tool_identity(), "ready": ready, "blockers": blockers,
             "confirmation_sha256": sha(token.encode()) if token else None,
             "warnings": [
                 "此操作会写入 bootloader、分区表、OTA 初始数据与应用；可能使原有固件或数据不可用，不执行全片擦除。",
-                "目标为采购记录 N32R16V：32MB OPI Flash / 16MB OPI PSRAM，80MHz；实物丝印、启动和可用 PSRAM 尚未验证。",
+                "目标为 N32R16V 配置：32MB OPI Flash / 16MB OPI PSRAM，80MHz；配置不证明当前设备型号或全部内存容量已验收。",
                 "使用官方 large_fat_32MB 分区（双 4.5MiB 应用 + FAT）；与旧仿真分区不同，原文件系统/OTA 数据可能不可用。",
                 "Serial 日志使用 UART0：优先连接 USB 转串口接口，当前未启用原生 USB CDC。",
                 "Wokwi 接线/屏幕参数不代表实物兼容；上传成功不代表功能验收通过。",
@@ -159,7 +155,7 @@ def _load_plan(project, ident):
 
 
 async def execute_upload(project, ident, confirmation):
-    """Called only by explicit human UI/CLI confirmation. No shell, erase-all or force.
+    """Called by an explicit user execute action. No shell, erase-all or force.
 
     Project lock is held through the bounded flash operation, preventing ordinary
     application mutations. Each claimed plan can execute at most once, including
@@ -170,8 +166,8 @@ async def execute_upload(project, ident, confirmation):
         receipt = folder / "execution.json"
         if receipt.exists():
             fail("UPLOAD_ALREADY_ATTEMPTED", "计划已执行或已被占用；失败/取消也不自动重试，请检查日志并重新准备。")
-        if not plan.get("ready") or not plan.get("hardware_reviewed") or plan.get("board_confirmed") != PROFILE["board"]:
-            fail("UPLOAD_CONFIRMATION_REQUIRED", "预览尚未完成端口、板卡及实物核对，禁止烧录。")
+        if not plan.get("ready") or plan.get("board_confirmed") != PROFILE["board"]:
+            fail("UPLOAD_CONFIRMATION_REQUIRED", "预览尚未绑定有效端口和目标配置，请重新准备固件。")
         if not isinstance(confirmation, str) or not hmac.compare_digest(sha(confirmation.encode()), plan.get("confirmation_sha256") or ""):
             fail("UPLOAD_CONFIRMATION_REQUIRED", "确认码无效，禁止烧录。")
         if not isinstance(plan.get("expires_at"), (int, float)) or time.time() > plan["expires_at"]:
@@ -196,6 +192,7 @@ async def execute_upload(project, ident, confirmation):
         command = command_for(folder, selected["device"])
         report = {"plan_id": ident, "project_id": project.id, "version": state["version"],
                   "source_sha256": plan["source_sha256"], "port": selected,
+                  "authorization": "explicit_user_execute",
                   "status": "started", "started_at": time.time(), "exit_code": None,
                   "command": command, "log": str(folder / "upload.log"), "behavior": "not_run"}
         atomic_json(receipt, report)  # Claim BEFORE the first hardware operation.

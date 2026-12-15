@@ -5,6 +5,9 @@ import re
 import tomllib
 from pathlib import PurePosixPath
 
+from .power import supply_issues
+from .i2c import address_issues
+
 REQUIRED = {
     "vscode": {"src/main.cpp", "diagram.json", "platformio.ini", "wokwi.toml", "README.md"},
     "arduino": {"sketch.ino", "diagram.json", "libraries.txt", "README.md"},
@@ -136,41 +139,16 @@ def check(state):
             expected = {tuple(sorted((e["a"], e["b"]))) for e in design["connections"]}
             if len(set(pairs)) != len(pairs) or set(pairs) != expected:
                 issue("CONNECTION_MISMATCH", "diagram.json", "diagram连接与design不一致或存在重复连接。")
-            # Union/find catches rail shorts through indirect wiring, not just direct pairs.
-            parent = {}
-            def find(node):
-                parent.setdefault(node, node)
-                if parent[node] != node:
-                    parent[node] = find(parent[node])
-                return parent[node]
-            board_pins = hardware.get("mcu", {}).get("upstream_definition", {}).get("pins", [])
-            for prefix in ("GND", "3V3"):
-                same_rail = ["mcu:" + pin for pin in board_pins if pin.startswith(prefix)]
-                for pin in same_rail[1:]:
-                    parent[find(pin)] = find(same_rail[0])
-            for a, b in pairs:
-                parent[find(a)] = find(b)
-            rails = {pin: find("mcu:" + pin) for pin in hardware.get("mcu", {}).get("upstream_definition", {}).get("pins", []) if pin.startswith(("3V3", "GND")) or pin == "5V"}
-            groups = {"ground": {v for k, v in rails.items() if k.startswith("GND")}, "3v3": {v for k, v in rails.items() if k.startswith("3V3")}, "5v": {v for k, v in rails.items() if k == "5V"}}
-            if groups["ground"] & (groups["3v3"] | groups["5v"]) or groups["3v3"] & groups["5v"]:
-                issue("POWER_SHORT", "diagram.json", "供电轨与地或不同供电轨相连。")
+            for code, message in supply_issues(hardware, pairs):
+                issue(code, "diagram.json", message)
+            for code, message in address_issues(hardware, pairs):
+                issue(code, "diagram.json", message)
             shared = hardware.get("mcu", {}).get("shared_configuration") or {}
             preferred = set(shared.get("gpio_policy", {}).get("preferred_digital_gpio", []))
             for a, b in pairs:
                 for endpoint in (a, b):
                     if endpoint.startswith("mcu:") and endpoint[4:].isdigit() and int(endpoint[4:]) not in preferred:
                         issue("RESERVED_GPIO", "diagram.json", f"{endpoint}不在当前保守GPIO分配范围。")
-            for ident, info in hardware.items():
-                if ident == "mcu":
-                    continue
-                mapping = info["profile"]["simulation"].get("logical_signal_to_model_pin", {})
-                for signal, pin in mapping.items():
-                    endpoint = f"{ident}:{pin}"
-                    if signal in {"POWER", "GROUND"}:
-                        voltage = info["profile"].get("electrical_profile", {}).get("supply_v")
-                        targets = groups["ground"] if signal == "GROUND" else groups["3v3"] if voltage == 3.3 else groups["5v"] if voltage == 5 else groups["3v3"] | groups["5v"]
-                        if find(endpoint) not in targets:
-                            issue("POWER_NOT_CONNECTED", "diagram.json", f"{endpoint}未连接对应供电或地。")
         except (ValueError, KeyError, TypeError, RecursionError):
             issue("INVALID_DIAGRAM", "diagram.json", "diagram不是合法的Wokwi基础结构；检查JSON、version、parts和connections。")
         source_name = "sketch.ino" if template == "arduino" else "src/main.cpp"

@@ -1,0 +1,140 @@
+import unittest
+
+from hardware_claw.contracts.review_simulation import PrepareExperimentInput
+from hardware_claw.contracts.simulation_mcp import InspectSimulationInput
+from hardware_claw.stages.experiment_compiler import compile_experiment, timeline
+
+
+class CompilerTests(unittest.TestCase):
+    def setUp(self):
+        self.context = {"project_version": 2, "io_map": {"inputs": {
+            "key.pressed": {"action": "set", "operation": "wokwi_set_control", "range": [0, 1],
+                            "type": "int", "arguments": {"partId": "key", "control": "pressed"}},
+            "dial.x": {"action": "set", "operation": "wokwi_set_control", "range": [-1, 1],
+                       "arguments": {"partId": "dial", "control": "x"}}},
+            "outputs": {"serial": {"operation": "wokwi_read_serial", "arguments": {"clear": True}}}},
+            "capabilities": {"observability": {"events": {"edge": {"contains": "[edge]", "clock_prefix": "ts="}}}}}
+        self.press = dict(id="tap", op="press", channel="key.pressed", duration_ms=120)
+        self.gate = dict(id="seen", op="wait_event", event="edge", timeout_ms=5000)
+        self.sample = dict(id="log", op="observe", duration_ms=1500)
+
+    def compile(self, steps, stimulus="tap", evidence=("log",)):
+        req = PrepareExperimentInput(objective="test", steps=steps, checks=[dict(
+            behavior_id="B1", stimulus=stimulus, evidence=list(evidence), comparison="compare")])
+        return compile_experiment(self.context, req.model_dump()["steps"], req.model_dump()["checks"])
+
+    def test_auto_release_and_pulse_restore(self):
+        pulse = dict(id="p", op="pulse", channel="dial.x", duration_ms=11000, value=0.7, restore=-1)
+        actions, _, _ = self.compile([self.press, pulse, self.sample])
+        self.assertEqual([a["arguments"].get("value") for a in actions[:-1]], [1, None, 0, .7, None, None, -1])
+        self.assertEqual(actions[-1]["arguments"]["since_action"], 3)
+        for broken in [pulse | {"restore": None}, pulse | {"restore": 2}, self.press | {"channel": "dial.x"}]:
+            with self.assertRaises(ValueError):
+                self.compile([self.press, broken | {"id": "bad"}, self.sample])
+
+    def test_named_indices_and_rejections(self):
+        steps = [self.press, self.gate, self.sample]
+        actions, _, ex = self.compile(steps, evidence=["seen", "log"])
+        self.assertEqual(ex[0]["read_indices"], [3, 4])
+        self.assertEqual(actions[3]["arguments"]["contains"], "[edge]")
+        for invalid in [steps + [self.sample], [self.press, self.gate | {"event": "fake"}, self.sample],
+                        [self.sample, self.press], [self.press, self.sample | {"since": "future"}],
+                        [self.press, dict(id="log", op="snapshot", channel="vcd")]]:
+            with self.assertRaises(ValueError):
+                self.compile(invalid)
+        for refs in [["tap"], ["unknown"], ["log", "log"]]:
+            with self.assertRaises(ValueError):
+                self.compile(steps, evidence=refs)
+
+    def test_timeline_expansion_and_conditional_bounds(self):
+        actions, labels, _ = self.compile([self.gate, self.press, self.sample])
+        preview = timeline(actions, labels)
+        self.assertEqual(preview["actions"][-1]["start_wait_ms"], [120, 5120])
+        self.assertEqual(preview["total_wait_ms"], [1620, 6620])
+        self.assertEqual(labels, ["seen", "tap", "tap", "tap", "log"])
+
+    def test_independent_binding_errors_return_in_one_batch(self):
+        checks = [dict(behavior_id="B1", evidence=["log"], comparison="response"),
+                  dict(behavior_id="B2", stimulus="tap", evidence=["missing"], comparison="delay"),
+                  dict(behavior_id="B3", stimulus="tap", evidence=["log"], comparison="valid")]
+        with self.assertRaises(ValueError) as caught:
+            compile_experiment(self.context, [self.press, self.sample], checks)
+        self.assertEqual([msg.split(":")[0] for msg in caught.exception.issues], ["B1", "B2"])
+
+    def test_background_requires_anchor_continuous_session_and_read_only(self):
+        anchor = dict(operation="wait", arguments={"milliseconds": 100})
+        sample = dict(operation="sample_serial", offset_ms=0, arguments={"duration_ms": 500})
+        clear = dict(operation="wokwi_read_serial", arguments={"clear": True})
+        for actions in ([sample], [anchor, sample, clear], [anchor, sample, dict(operation="wokwi_restart_simulation")],
+                        [anchor, clear | {"offset_ms": 10}], [anchor, anchor | {"offset_ms": 20}],
+                        [anchor, sample | {"offset_ms": 90000, "arguments": {"duration_ms": 70000}}]):
+            with self.subTest(actions=actions), self.assertRaises(ValueError):
+                InspectSimulationInput(expected_version=2, actions=actions)
+
+    def test_preserve_earlier_scope_across_inputs_and_snapshot(self):
+        steps = [self.press, dict(id="move", op="set", channel="dial.x", value=1),
+                 dict(id="now", op="snapshot", channel="serial"), self.sample | {"since": "tap"}]
+        actions, _, _ = self.compile(steps)
+        self.assertEqual(actions[-1]["arguments"]["since_action"], 0)
+        self.assertFalse(actions[-2]["arguments"]["clear"])
+
+    def test_background_anchors_hold_duration_and_binding(self):
+        steps = [self.gate, self.press, self.press | {"id": "again"}]
+        reads = [self.sample | {"after": "tap"}, dict(id="shot", op="snapshot", after="tap",
+                 part_id="display", offset_ms=80)]
+        checks = [dict(behavior_id="B1", stimulus="tap", evidence=["log", "shot"], comparison="response")]
+        actions, labels, exp = compile_experiment(self.context, steps, checks, reads)
+        view = timeline(actions, labels)
+        self.assertEqual(view["hold_ranges_ms"], [[120,120], [0,0], [120,120]])
+        self.assertEqual(view["foreground_wait_ms"], [240, 5240])
+        self.assertEqual(view["total_wait_ms"], [1500, 6500])
+        self.assertEqual(view["actions"][3]["start_wait_ms"], [80,5080])
+        self.assertNotIn("next_input", view["actions"][3])
+        self.assertEqual(view["actions"][2]["next_input"]["relative_ms"], [120,120])
+        self.assertEqual(view["actions"][2]["next_input"]["risk"], "may_span_change")
+        self.assertEqual(actions[2]["arguments"]["since_action"], 1)
+        self.assertEqual(exp[0]["read_indices"], [2,3])
+        for invalid in [{"after":"missing"}, {"after":"shot"}, {"id":"tap"}, {"duration_ms":3},
+                        {"channel":"serial"}, {"offset_ms":-1}]:
+            with self.assertRaises(ValueError):
+                compile_experiment(self.context, steps, checks, [reads[0], reads[1] | invalid])
+
+    def test_hold_does_not_restart_for_identical_input_or_include_prior_gate(self):
+        down = dict(id="down", op="set", channel="key.pressed", value=1)
+        steps = [self.gate, down, dict(id="wait", op="delay", duration_ms=1400), down | {"id":"repeat"},
+                 self.sample | {"duration_ms":300}, self.gate | {"id":"during"}, down | {"id":"up","value":0}]
+        with self.assertRaisesRegex(ValueError, r"log \(\+300ms\)"):
+            self.compile(steps, stimulus="down")
+        # Legacy sequential batches still report all elapsed time.
+        actions, labels, _ = self.compile(steps[:-1], stimulus="down")
+        actions.append(dict(operation="wokwi_set_control", arguments=dict(partId="key", control="pressed", value=0)))
+        labels.append("up")
+        view = timeline(actions, labels)
+        self.assertEqual(view["hold_ranges_ms"], [[1700,6700]])
+        self.assertTrue(view["actions"][3]["repeated_value"])
+        self.assertIsNone(view["holds"][-1]["range_ms"])
+
+    def test_between_input_sampling_must_not_hide_control_time(self):
+        start = dict(id="start", op="set", channel="dial.x", value=1)
+        end = start | {"id":"end", "value":0}
+        delay = dict(id="hold", op="delay", duration_ms=230)
+        read = self.sample | {"duration_ms":400}
+        with self.assertRaisesRegex(ValueError, "observations"):
+            self.compile([start, delay, read, end], stimulus="start")
+        checks = [dict(behavior_id="B1", stimulus="start", evidence=["log"], comparison="state change")]
+        actions, labels, _ = compile_experiment(self.context, [start, delay, end], checks, [read | {"after":"start"}])
+        self.assertEqual(timeline(actions, labels)["hold_ranges_ms"], [[230, 230]])
+        self.compile([read | {"id":"baseline"}, start, end, read | {"since":"start"}], stimulus="start")
+
+    def test_delayed_baseline_and_tied_reads(self):
+        steps = [dict(id="begin",op="delay",duration_ms=600), self.press]
+        baseline = dict(id="log",op="snapshot",after="begin",offset_ms=0,channel="serial")
+        checks = [dict(behavior_id="B1", evidence=["log"],comparison="initial value")]
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            compile_experiment(self.context, steps, checks, [baseline])
+        steps.insert(1, dict(id="before",op="delay",duration_ms=50))
+        actions, labels, _ = compile_experiment(self.context, steps, checks, [baseline])
+        self.assertNotIn("next_input", timeline(actions,labels)["actions"][1])
+        checks[0]["stimulus"] = "tap"
+        actions, labels, _ = compile_experiment(self.context, steps, checks, [baseline | {"after":"tap","offset_ms":120}])
+        self.assertEqual(timeline(actions, labels)["actions"][3]["next_input"]["risk"], "starts_at_or_after_change")

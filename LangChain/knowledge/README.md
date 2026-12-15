@@ -33,7 +33,7 @@ knowledge/
 - `programming`：当前整理的平台范围、库元数据入口、头文件和明确的仿真供电配置。库名/版本从原始 library.properties 读取；不把声明兼容写成验证通过。
 - `documents.simulation` / `api` / `guidance`：每项有 ref、purpose、read_when、load，分别说明文件位置、作用、何时阅读、是否基础必读。load只能为essential或reference，维护时确定，不由模型临时判断。三组均保留；缺少来源可以为空并写缺口，不伪造链接。
 - `availability`：资料级可用状态、缺口和三个独立验证状态。
-- `observation_controls`：已有来源支持的模型观测入口，不由 attrs 自动推断。
+- `observation_controls`：运行时可由程序设置的、有来源的控制项，不由初始属性或 GUI 滑块推断。可调输入只有手动/启动配置支持时，分别在 `simulation` 和 `availability.missing_information` 记录已知能力与自动化缺口。见[入库检查](../../docs/guides/HARDWARE_ONBOARDING.md)。
 
 卡内 `ref` 统一相对本目录。`provenance.inventory_ref` 相对项目根目录；采购事实不是厂家规格。平台当前仍是 ESP32-S3/Arduino 2.0.17 仿真基线，多板卡扩展尚未完成。
 
@@ -54,6 +54,8 @@ Agent仅注册两个硬件工具：`search_hardware`返回可用于选型的功�
 `KnowledgeCatalog`为工程服务派生兼容profile，不在磁盘维护第二套资料。旧get_hardware_info/read_hardware_documents包装仅留作内部兼容及测试，不再向Agent注册。主协调和三个固定子Agent已实现，见[架构](../../docs/architecture/OVERVIEW.md)。
 
 完整上游数据随运行库保留，不代表全部发送给模型。索引卡负责选型，后续按阶段与任务需要读取对应入口。
+
+对于有来源的常开干触点，`simulation.normally_open_contact` 用 `terminals` 声明两组端子（组内永久导通，动作时两组接通），`source_ref` 指向本卡的仿真模型文档。端子须属于模型、不得跨组重复。宿主据此检查直连电路的旁路、GPIO 钳位及动作时的跨电源轨短接；未声明的器件不猜测内部连通关系。这不是通用模拟电路分析，也不证明固件行为。
 
 上游版本、路径和哈希见`sources.lock.json`；许可和来源范围见[说明](../../THIRD_PARTY_NOTICES.md)。历史库和实验材料不属于公开运行包。
 

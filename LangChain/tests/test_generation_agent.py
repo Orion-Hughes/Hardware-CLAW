@@ -37,6 +37,13 @@ class GenerationModel(BaseChatModel):
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         child = '生成子Agent' in messages[0].content
         last = messages[-1]
+        if '硬件接线节点' in messages[0].content:
+            existing = json.loads(messages[1].content)['existing_design']
+            decision = {'action': 'reuse', 'reason': 'unchanged'} if existing else {
+                'action': 'design', 'reason': 'initial board design', 'design': DESIGN}
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(content='', tool_calls=[
+                {'id': 'wiring', 'name': 'WiringDecision', 'args': decision}],
+                usage_metadata={'input_tokens': 10, 'output_tokens': 2, 'total_tokens': 12}))])
         if '一次性提交最小文字补丁' in messages[0].content:
             old = 'void loop(){ delay(100); }' if self.mode == 'bad_repair' else 'void cycle(){ delay(100); }'
             edit = {'path':'src/main.cpp','old_text':old,'new_text':'void loop(){ delay(75); }'}
@@ -47,19 +54,39 @@ class GenerationModel(BaseChatModel):
                  and m.name in {'get_project','update_project_design','scaffold_project','write_project_files'}
                  and json.loads(m.content).get('data')]
         version = prior[-1]['version'] if prior else 0
+        last_write_files = next((
+            call['args'].get('files', {}) for message in reversed(messages[:-1])
+            if isinstance(message, AIMessage) for call in message.tool_calls
+            if isinstance(last, ToolMessage) and call['id'] == last.tool_call_id
+            and call['name'] == 'write_project_files'), {})
         if child:
+            context = json.loads(messages[1].content)
+            modifying = context.get('generation_mode') == 'modify'
             report = {'status':'candidate','summary':'fixture candidate','hardware_ids':[BOARD],'project_version':version}
+            if context.get('review_feedback'):
+                report['repair_responses'] = [
+                    {'item_id': row['item_id'], 'disposition': 'changed',
+                     'reason': 'Offline orchestration fixture changed its application and README; not acceptance.',
+                     'files': ['src/main.cpp', 'README.md']}
+                    for row in context['review_feedback']['repair_requests']]
             if self.mode == 'claim': name,args='GenerationReport',report
             elif not isinstance(last,ToolMessage) or self.mode == 'loop': name,args='get_project',{}
             elif last.name=='get_project': name,args='read_hardware',{'hardware_ids':[BOARD]}
-            elif last.name=='read_hardware': name,args='update_project_design',{'expected_version':version,'design':DESIGN}
-            elif last.name=='update_project_design': name,args='scaffold_project',{'expected_version':version}
-            elif last.name=='scaffold_project':
+            elif last.name=='read_hardware' and modifying:
+                name,args='read_project_file',{'path':'src/main.cpp'}
+            elif last.name=='read_project_file' and json.loads(last.content)['data']['path']=='src/main.cpp':
+                name,args='read_project_file',{'path':'README.md'}
+            elif last.name=='read_hardware' or (last.name=='read_project_file' and json.loads(last.content)['data']['path']=='README.md'):
+                name,args='read_project_file',{'path':'diagram.json'}
+            elif last.name=='read_project_file' or (last.name=='write_project_files'
+                    and json.loads(last.content).get('error_code')=='INVALID_TOOL_JSON'):
+                name,args='write_project_files',{'expected_version':version,'files':{'README.md':'Intended fixture behavior; no functional acceptance.'}}
+            elif last.name=='write_project_files' and 'src/main.cpp' not in last_write_files:
                 source = SOURCE.replace('void loop', 'void cycle') if self.mode in {'repair','bad_repair'} else SOURCE
-                name,args='write_project_files',{'expected_version':version,'files':{'src/main.cpp':source,'README.md':'software fixture only'}}
-            elif last.name=='write_project_files' and json.loads(last.content).get('error_code')=='INVALID_TOOL_JSON':
-                name,args='write_project_files',{'expected_version':version,
-                     'files':{'src/main.cpp':SOURCE,'README.md':'software fixture only'}}
+                if modifying:
+                    source = source.replace('delay(100)', 'delay(125)')
+                name,args='write_project_files',{'expected_version':version,'files':{
+                    'src/main.cpp':source, 'README.md':'software fixture modified' if modifying else 'software fixture only'}}
             elif last.name=='write_project_files' and self.mode=='preempted_report': name,args='get_project',{}
             else: name,args='GenerationReport',report
             if name=='write_project_files' and self.mode in {'file_json','file_json_repeat'} and (
@@ -97,7 +124,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         missing = set(first['stage_usage']['missing_required_refs'])
         self.assertTrue(missing)
         self.assertFalse(first['stage_usage']['ready'])
-        bad = await tools['update_project_design'].ainvoke({'expected_version': version, 'design': DESIGN})
+        bad = await tools['write_project_files'].ainvoke({'expected_version': version, 'files': {'README.md':'sample'}})
         self.assertEqual(bad['error_code'], 'MISSING_USAGE_SOURCE')
         self.assertEqual(set(bad['data']['missing_required_refs']), missing)
         self.assertTrue(bad['data']['next_reads'])
@@ -154,10 +181,16 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result['status'],'completed')
         self.assertEqual(self.c.state()['project_id'],self.c.project.id)
         detail=self.c.store.record(self.c.task_id,result['result']['detail_ref'])
-        self.assertEqual(detail['metrics']['model_responses'],6)
-        self.assertEqual(self.c.state()['usage_by_role']['generation']['total_tokens'],72)
+        self.assertEqual(detail['metrics']['model_responses'],7)
+        self.assertEqual(self.c.state()['usage_by_role']['generation']['total_tokens'],84)
+        self.assertEqual(detail['implementation_notes']['status'], 'recorded_before_source')
         self.assertEqual(self.c.project.get()['file_check']['verdict'],'pass')
         self.assertEqual(self.c.project.delivery()['behavior'],'not_run')
+        delivery = self.c.project.delivery()
+        manifest = json.loads((Path(delivery['simulation_folder']) / '_hwclaw_manifest.json').read_text('utf-8'))
+        self.assertEqual(manifest['handoff']['producer'], 'host_program')
+        self.assertEqual(manifest['handoff']['behavior_description']['completeness'], 'not_checked')
+        self.assertTrue((Path(delivery['simulation_folder']) / manifest['handoff']['gpio_map_ref']).is_file())
         self.assertNotIn('messages',detail['context'])
 
     async def test_parent_routes_generation_delivers_and_reports_new_binding(self):
@@ -167,8 +200,8 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             status=await execute_turn(GenerationModel(),'fixture generate',[],emit,coordinator=self.c)
         self.assertEqual(status,'completed')
         summary=events[-1][1]
-        self.assertEqual(summary['model_responses'],9)
-        self.assertEqual(summary['tokens_reported'],108)
+        self.assertEqual(summary['model_responses'],10)
+        self.assertEqual(summary['tokens_reported'],120)
         self.assertEqual(summary['project']['delivery_status'],'ready_for_vscode')
         self.assertEqual(summary['project']['behavior'],'not_run')
 
@@ -196,7 +229,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.c.begin_turn('new explicit request');self.c.check_budget()
 
     async def test_budget_after_candidate_write_still_exports_without_extra_call(self):
-        with patch.object(limits,'GENERATION_TOTAL_TOKENS',72), patch.object(limits,'COORDINATOR_TOTAL_TOKENS',60+1):
+        with patch.object(limits,'GENERATION_TOTAL_TOKENS',84), patch.object(limits,'COORDINATOR_TOTAL_TOKENS',72+1):
             result=await self.child()
         self.assertEqual(result['status'],'completed')
         self.assertEqual(self.c.project.delivery()['delivery_status'],'ready_for_vscode')
@@ -207,11 +240,11 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(mode=mode):
                 version = self.c.project.get()['version'] if self.c.project else None
                 self.c.begin_turn('check bounded candidate recovery')
-                with patch.object(limits, 'GENERATION_MODEL_CALLS', 5):
+                with patch.object(limits, 'GENERATION_MODEL_CALLS', 8 if self.c.project else 6):
                     result = await self.child(mode, expected=version)
                 self.assertEqual(result['status'], expected)
                 detail = self.c.store.record(self.c.task_id, result['result']['detail_ref'])
-                self.assertEqual(detail['metrics']['api_attempts'], 5)
+                self.assertEqual(detail['metrics']['api_attempts'], 8 if version is not None else 6)
                 self.assertEqual([e['reason'] for e in detail['events'] if e['kind']=='candidate_recovered'],
                                  ['ModelCallLimitExceededError'])
                 self.assertTrue(any(e['kind']=='candidate_check' for e in detail['events']))
@@ -221,7 +254,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.c.builtin_stages=True; events=[]
         async def emit(k,d):events.append((k,d))
         # The sixth child response requests another tool, but the budget has now been exhausted.
-        with patch.object(limits,'COORDINATOR_TOTAL_TOKENS',85), \
+        with patch.object(limits,'COORDINATOR_TOTAL_TOKENS',97), \
                 patch('hardware_claw.adapters.compiler.compile_project',side_effect=self.fake_compile):
             status=await execute_turn(GenerationModel(mode='preempted_report'),'fixture generate',[],emit,coordinator=self.c)
         self.assertEqual(status,'completed')
@@ -229,32 +262,32 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1][1]['main_model_responses'],2)
 
     async def test_one_extra_repair_for_actionable_diagnostics(self):
-        with patch.object(limits,'GENERATION_TOTAL_TOKENS',72):
+        with patch.object(limits,'GENERATION_TOTAL_TOKENS',84):
             result=await self.child('repair')
         self.assertEqual(result['status'],'completed')
         self.assertIn('delay(75)',self.c.project.read_file('src/main.cpp')['content'])
         detail=self.c.store.record(self.c.task_id,result['result']['detail_ref'])
-        self.assertEqual(detail['metrics']['api_attempts'],7)
+        self.assertEqual(detail['metrics']['api_attempts'],8)
         self.assertEqual([e['reserve'] for e in detail['events'] if e['kind']=='candidate_repair_request'],[True])
         self.assertEqual([e['step'] for e in detail['events'] if e['kind']=='candidate_check'],['static','build'])
         self.assertIsNotNone(self.c.state().get('generation_repair_reserve'))
 
     async def test_out_of_scope_extra_repair_preserves_candidate_and_reserve_is_spent(self):
-        with patch.object(limits,'GENERATION_TOTAL_TOKENS',72):
+        with patch.object(limits,'GENERATION_TOTAL_TOKENS',84):
             result=await self.child('bad_repair')
         self.assertEqual(result['result']['blockers'],['REPAIR_SCOPE'])
         self.assertIn('void cycle',self.c.project.read_file('src/main.cpp')['content'])
         self.assertNotEqual(self.c.project.delivery()['delivery_status'],'ready_for_vscode')
         first = self.c.state()['generation_repair_reserve']
         self.c.begin_turn('retry fixture')
-        with patch.object(limits,'GENERATION_TOTAL_TOKENS',72):
+        with patch.object(limits,'GENERATION_TOTAL_TOKENS',108):
             retry=await self.child('repair',expected=self.c.project.get()['version'])
         self.assertEqual(retry['result']['blockers'],['CANDIDATE_STATIC_FAILED'])
         self.assertEqual(self.c.state()['generation_repair_reserve'],first)
 
     async def test_compiler_infrastructure_failure_does_not_consume_extra_request(self):
         attach_generation(self.c,GenerationModel())
-        with patch.object(limits,'GENERATION_TOTAL_TOKENS',72), \
+        with patch.object(limits,'GENERATION_TOTAL_TOKENS',84), \
                 patch('hardware_claw.adapters.compiler.compile_project',
                       return_value={'verdict':'fail','diagnostics':['UnknownPackageError: Could not find the package']}):
             result=await self.c.run_stage('generation','fixture',self.c.state()['version'])
@@ -265,7 +298,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         result=await self.child('loop')
         self.assertEqual(result['result']['blockers'],['GENERATION_NO_PROGRESS'])
         detail=self.c.store.record(self.c.task_id,result['result']['detail_ref'])
-        self.assertEqual(detail['metrics']['model_responses'],3)
+        self.assertEqual(detail['metrics']['model_responses'],4)  # one wiring decision plus three firmware reads
 
     async def test_generation_report_uses_shared_json_repair(self):
         result=await self.child('json')
@@ -274,7 +307,7 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         feedback=[e for e in detail['events'] if e['kind']=='submission_feedback' and 'INVALID_REPORT_JSON' in e['content']]
         self.assertEqual(len(feedback),1)
         self.assertIn('GenerationReport Schema',feedback[0]['content'])
-        self.assertEqual(detail['metrics']['model_responses'],7)
+        self.assertEqual(detail['metrics']['model_responses'],8)
 
     async def test_invalid_file_arguments_are_returned_to_same_agent_and_resubmitted(self):
         result=await self.child('file_json')
@@ -283,8 +316,8 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
         feedback=[e for e in detail['events'] if e['kind']=='tool_argument_feedback']
         self.assertEqual(len(feedback),1)
         self.assertFalse(json.loads(feedback[0]['content'])['executed'])
-        self.assertEqual(detail['metrics']['model_responses'],7)
-        self.assertEqual(self.c.project.get()['version'],3)
+        self.assertEqual(detail['metrics']['model_responses'],8)
+        self.assertEqual(self.c.project.get()['version'],4)
 
     async def test_invalid_file_argument_retries_stop_without_writes(self):
         result=await self.child('file_json_repeat')
@@ -295,14 +328,15 @@ class GenerationTests(unittest.IsolatedAsyncioTestCase):
     async def test_scope_and_tool_surface(self):
         await self.child()
         trace=GenerationTrace(self.c,[BOARD]);tools={t.name:t for t in trace.make_tools()}
-        self.assertEqual(set(tools),{'read_hardware','load_template','get_project','update_project_design','scaffold_project',
+        self.assertEqual(set(tools),{'read_hardware','load_template','get_project',
             'read_project_file','write_project_files','apply_project_patch'})
         bad=await tools['read_hardware'].ainvoke({'hardware_ids':['sg90_180']})
         self.assertEqual(bad['error_code'],'SELECTION_SCOPE')
         await tools['read_hardware'].ainvoke({'hardware_ids':[BOARD]})
         design=DESIGN|{'components':[{'instance_id':'extra','hardware_id':'sg90_180'}]}
-        bad=await tools['update_project_design'].ainvoke({'expected_version':self.c.project.get()['version'],'design':design})
-        self.assertEqual(bad['error_code'],'SELECTION_SCOPE')
+        with self.assertRaises(WorkflowError) as caught:
+            trace.validate_design(design)
+        self.assertEqual(caught.exception.code,'SELECTION_SCOPE')
 
     async def test_changed_or_missing_selection_cannot_create_project(self):
         with self.c.store.edit(self.c.task_id) as (state,_):state['latest']={}

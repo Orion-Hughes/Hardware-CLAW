@@ -53,6 +53,15 @@
       "ECHO": "ECHO"
     },
     "proposed_attrs": {},
+    "adjustable_inputs": [{
+      "quantity": "distance",
+      "unit": "cm",
+      "initial_attribute": "distance",
+      "default": 400,
+      "interactive": {"method": "slider", "range": [2, 400]},
+      "automation_control_status": "verified_on_wokwi_mcp",
+      "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-hc-sr04.md"
+    }],
     "backend": "wokwi",
     "upstream_definition_ref": "upstream/wokwi-diagram-lint/parts/wokwi-hc-sr04.json",
     "simulation_test": "not_run",
@@ -73,9 +82,15 @@
     "simulation": [
       {
         "ref": "upstream/wokwi-docs/docs/parts/wokwi-hc-sr04.md",
-        "purpose": "Wokwi 模型端点、属性与仿真行为。",
+        "purpose": "模型端点、初始距离属性和运行中的手动滑块；本文不定义 MCP 自动化控制名。",
         "read_when": "wiring",
         "load": "essential"
+      },
+      {
+        "ref": "guidance/hc-sr04-mcp-distance.md",
+        "purpose": "运行时 distance 控制的接口、适用后端、实测证据及限制。",
+        "read_when": "simulation_planning",
+        "load": "reference"
       }
     ],
     "api": [
@@ -94,6 +109,12 @@
     ],
     "guidance": [
       {
+        "ref": "guidance/hc-sr04-echo-timing.md",
+        "purpose": "按任务时限选择有超时的脉宽测量或双边沿捕获；区分稳定性、准确度和显示平滑。",
+        "read_when": "before_implementation",
+        "load": "essential"
+      },
+      {
         "ref": "guidance/usage-boundaries.md",
         "purpose": "解释资料可信范围、引脚映射和仿真/实物区别。",
         "read_when": "before_implementation",
@@ -105,13 +126,20 @@
     "generation_status": "documented_not_tested",
     "blockers": [],
     "missing_information": [
-      "采购模块电气/接头未验证；此条目仅覆盖Wokwi模型。"
+      "采购模块电气/接头未验证；此条目仅覆盖Wokwi模型。",
+      "已验证仿真运行中切换距离，不代表已验证全量程精度或实物测距。"
     ],
     "compile_test": "not_run",
     "simulation_test": "not_run",
     "physical_test": "not_run"
   },
-  "observation_controls": [],
+  "observation_controls": [{
+    "name": "distance",
+    "type": "int",
+    "unit": "cm",
+    "range": [2, 400],
+    "source_ref": "guidance/hc-sr04-mcp-distance.md"
+  }],
   "provenance": {
     "association_origin": "local_source_linking_not_upstream_certification",
     "inventory_ref": null

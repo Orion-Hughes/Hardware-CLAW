@@ -17,15 +17,20 @@ class StageTrace(AgentMiddleware):
         self.attempts = 0
         self.recorded_messages = set()
         self.invalid_reports = 0
+        self.report_error_classes = set()
         self.json_repair_pending = False
         self.business_tool_names = set()
         self.invalid_arguments = 0
 
-    def reject_report(self, error):
-        # Syntax and semantic rejections share one correction allowance.
+    def reject_report(self, error, category=None):
         self.invalid_reports += 1
-        if self.invalid_reports >= 2:
+        # A candidate may fix an evidence citation but introduce a schema error.
+        # Allow one report-only correction per class, two in total for generation.
+        category = category or error.code
+        limit = 2 if self.role == 'generation' else 1
+        if self.invalid_reports > limit or category in self.report_error_classes:
             raise error
+        self.report_error_classes.add(category)
 
     def report_feedback(self, exc, audit_error=None):
         # LangChain can call the feedback handler before the model middleware sees the response.
@@ -46,7 +51,10 @@ class StageTrace(AgentMiddleware):
                 if issue['type'] == 'extra_forbidden':
                     detail['fix'] = '删除该字段。'
                 issues.append(detail)
-        self.reject_report(audit_error or WorkflowError('INVALID_HANDOFF', '两次报告校验失败，停止本阶段。'))
+        code = audit_error.code if audit_error else 'INVALID_HANDOFF'
+        self.events.append({'kind': 'report_rejection', 'error_code': code, 'issues': issues})
+        self.reject_report(audit_error or WorkflowError('INVALID_HANDOFF', '报告格式校验未通过，修正额度已用完。'),
+                           'evidence' if audit_error else 'schema')
         self.json_repair_pending = True
         return json.dumps({'error_code': audit_error.code if audit_error else 'INVALID_HANDOFF',
             'summary': str(audit_error) if audit_error else '报告不符合工具格式。', 'issues': issues,

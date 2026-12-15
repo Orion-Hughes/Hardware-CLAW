@@ -59,8 +59,8 @@ class DeploymentHTTPTests(unittest.IsolatedAsyncioTestCase):
         await self.controller.shutdown()
         await self.client.aclose()
 
-    def fake_prepare(self, project, version, *, port, board, hardware_reviewed):
-        ready = bool(port and board and hardware_reviewed)
+    def fake_prepare(self, project, version, *, port, board):
+        ready = bool(port and board)
         return {"plan_id": "a" * 32, "project_id": project.id, "version": version,
                 "ready": ready, "confirmation": "PRIVATE_TEST_TOKEN" if ready else None,
                 "confirmation_sha256": "private", "profile": dict(module.PROFILE), "port": {"device": port} if port else None,
@@ -81,13 +81,17 @@ class DeploymentHTTPTests(unittest.IsolatedAsyncioTestCase):
         return (await self.client.get(P + "/api/jobs/" + ident)).json()
 
     async def ready_plan(self):
-        return await self.complete(await self.post("/prepare", self.body(port="COM7", board=module.PROFILE["board"], hardware_reviewed=True)))
+        return await self.complete(await self.post("/prepare", self.body(port="COM7", board=module.PROFILE["board"])))
 
     async def test_page_assets_folder_listing_and_real_project_info(self):
         page = await self.client.get(P)
         self.assertIn("选择工程与设备", page.text)
         self.assertIn("frame-ancestors 'none'", page.headers["content-security-policy"])
         self.assertIn("HttpOnly", page.headers["set-cookie"])
+        self.assertIn("烧录到开发板", page.text)
+        for removed in ('id="confirm-dialog"', 'id="confirm-text"',
+                        'id="hardware-reviewed"', 'id="risk-reviewed"'):
+            self.assertNotIn(removed, page.text)
         for name in ("app.js", "style.css", "flash.svg"):
             self.assertEqual((await self.client.get(P + "/assets/" + name)).status_code, 200)
         self.assertEqual((await self.client.get(P + "/assets/DS_Api.txt")).status_code, 404)
@@ -131,12 +135,11 @@ class DeploymentHTTPTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((self.project.meta / "uploads/web_jobs" / (job["id"] + ".json")).is_file())
         self.execute.assert_not_called()
 
-    async def test_ready_preview_still_needs_separate_human_confirmation(self):
+    async def test_ready_preview_waits_for_execute_without_typed_confirmation(self):
         job = await self.ready_plan()
         self.assertTrue(job["result"]["plan"]["ready"])
         self.assertNotIn("PRIVATE_TEST_TOKEN", str(job))
-        for body, code in (({"plan_id": "a" * 32, "confirmation_text": "yes"}, 422),
-                           ({"plan_id": "b" * 32, "confirmation_text": "确认烧录"}, 409)):
+        for body, code in (({}, 422), ({"plan_id": "b" * 32}, 409)):
             self.assertEqual((await self.post("/execute", body)).status_code, code)
         self.execute.assert_not_called()
 
@@ -144,15 +147,37 @@ class DeploymentHTTPTests(unittest.IsolatedAsyncioTestCase):
         await self.ready_plan()
         self.execute.side_effect = None
         self.execute.return_value = {"status": "uploaded", "version": 3, "behavior": "not_run"}
-        response = await self.post("/execute", {"plan_id": "a" * 32, "confirmation_text": "确认烧录"})
+        response = await self.post("/execute", {"plan_id": "a" * 32})
         job = await self.complete(response)
         self.assertEqual(job["status"], "completed")
         self.assertEqual(job["result"]["behavior"], "not_run")
         self.assertEqual(self.execute.await_args.args[2], "PRIVATE_TEST_TOKEN")
         self.assertNotIn("PRIVATE_TEST_TOKEN", str(job))
-        repeated = await self.post("/execute", {"plan_id": "a" * 32, "confirmation_text": "确认烧录"})
+        repeated = await self.post("/execute", {"plan_id": "a" * 32})
         self.assertEqual(repeated.status_code, 409)
         self.assertEqual(self.execute.await_count, 1)
+
+    async def test_execute_still_requires_same_origin_session_and_csrf(self):
+        await self.ready_plan()
+        for headers in ({}, {"Origin": "https://untrusted.example",
+                             "X-HWClaw-CSRF": self.headers["X-HWClaw-CSRF"]},
+                        {"Origin": BASE, "X-HWClaw-CSRF": "wrong"}):
+            response = await self.post("/execute", {"plan_id": "a" * 32}, headers)
+            self.assertEqual(response.status_code, 403)
+        self.execute.assert_not_called()
+        self.assertIsNotNone(self.controller.session(self.owner)["plan"])
+
+    async def test_second_session_cannot_execute_another_sessions_plan(self):
+        await self.ready_plan()
+        first_owner = self.owner
+        self.client.cookies.clear()
+        await self.client.get(P)
+        bootstrap = (await self.client.get(P + "/api/bootstrap")).json()
+        headers = {"Origin": BASE, "X-HWClaw-CSRF": bootstrap["csrf"]}
+        response = await self.post("/execute", {"plan_id": "a" * 32}, headers)
+        self.assertEqual(response.status_code, 409)
+        self.execute.assert_not_called()
+        self.assertIsNotNone(self.controller.session(first_owner)["plan"])
 
     async def test_stale_revision_is_blocked_before_compile_or_prepare(self):
         job = await self.complete(await self.post("/prepare", self.body(version=2, rebuild=True)))
@@ -212,7 +237,7 @@ class DeploymentHTTPTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancelled_upload_consumes_authorization_and_never_retries(self):
         await self.ready_plan()
         self.execute.side_effect = asyncio.CancelledError
-        response = await self.post("/execute", {"plan_id": "a" * 32, "confirmation_text": "确认烧录"})
+        response = await self.post("/execute", {"plan_id": "a" * 32})
         ident = response.json()["id"]
         await asyncio.gather(self.controller.jobs[ident]["task"], return_exceptions=True)
         self.assertEqual(self.controller.jobs[ident]["status"], "cancelled")

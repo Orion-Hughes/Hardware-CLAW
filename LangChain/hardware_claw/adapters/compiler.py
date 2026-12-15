@@ -14,6 +14,7 @@ from pathlib import Path
 from ..projects.service import ROOT, atomic_json, digest, fail
 from ..validation.files import check
 from ..catalog.driver_bundles import bundle_bytes, project_driver_bundles
+from ..validation.compiler_diagnostics import POLICY, application_errors, lossy_constants
 from .. import limits
 
 PIO = ROOT / "tools/platformio-venv/Scripts/pio.exe"
@@ -27,8 +28,14 @@ def fingerprint(state):
         "library_name": bundle["library_name"], "version": bundle["version"],
         "files": [(item["path"], item["sha256"]) for item in bundle["files"]],
     } for bundle in project_driver_bundles(state)]
-    return digest(json.dumps({"files": state["files"], "driver_bundles": bundles},
+    return digest(json.dumps({"files": state["files"], "driver_bundles": bundles,
+                              "compiler_policy": POLICY},
                              sort_keys=True, ensure_ascii=False))
+
+
+def build_workspace(project_id, attempt):
+    """Keep dependency/example paths short regardless of user-visible project ID length."""
+    return ROOT / "temp" / "builds" / digest(project_id)[:12] / attempt
 
 
 async def kill_tree(process):
@@ -87,6 +94,8 @@ def compiler_env(work):
     scratch = work / "tmp"
     scratch.mkdir()
     env.update(PLATFORMIO_CORE_DIR=str(ROOT / "pio"), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               PLATFORMIO_BUILD_UNFLAGS=POLICY["build_unflags"],
+               PLATFORMIO_BUILD_SRC_FLAGS=POLICY["build_src_flags"],
                TEMP=str(scratch), TMP=str(scratch), TMPDIR=str(scratch))
     return env
 
@@ -120,7 +129,7 @@ async def compile_project(project, expected_version, *, timeout=BUILD_TIMEOUT, o
                 if ":" in include or "\\" in include or include.startswith("/") or ".." in include.split("/"):
                     fail("EXTERNAL_INCLUDE", "不允许引用工程外源码路径。")
     attempt = uuid.uuid4().hex
-    work = ROOT / "temp" / "builds" / project.id / attempt
+    work = build_workspace(project.id, attempt)
     work.mkdir(parents=True)
     for name, content in state["files"].items():
         if name == "platformio.ini":
@@ -150,8 +159,17 @@ async def compile_project(project, expected_version, *, timeout=BUILD_TIMEOUT, o
         fail("COMPILER_START_FAILED", "编译器无法启动。")
     text = log.read_text(encoding="utf-8", errors="replace") if log.exists() else ""
     diagnostics = [line for line in text.splitlines() if re.search(r"error:|fatal|FAILED|Error", line, re.I)]
+    quality_errors = lossy_constants(text, work, state["files"])
+    # GCC may exit zero for a constant whose stored value is demonstrably wrong.
+    # Keep exit_code and raw warning intact; reject only the host delivery gate.
+    if verdict == "pass" and quality_errors:
+        verdict = "fail"
+    actionable = list(dict.fromkeys([*quality_errors, *application_errors(text, work, state["files"])]))
+    diagnostics = [*actionable, *diagnostics]
     data = {"version": expected_version, "source_sha256": source_hash, "attempt": attempt,
             "verdict": verdict, "exit_code": code, "elapsed_seconds": round(time.monotonic() - started, 2),
+            "compiler_policy": dict(POLICY), "quality_errors": quality_errors,
+            "application_diagnostics": actionable[:40],
             "log": str(log), "diagnostics": list(dict.fromkeys(diagnostics))[:40],
             "diagnostics_total_unique": len(set(diagnostics)), "log_tail": text[-2500:],
             "artifacts": {}, "driver_bundles": injected_bundles,
@@ -168,9 +186,16 @@ async def compile_project(project, expected_version, *, timeout=BUILD_TIMEOUT, o
         project._check_live_files(current)
         if fingerprint(current) != source_hash:
             fail("VERSION_CONFLICT", "编译期间源码发生变化，不能交付旧固件。")
+        if log.is_file():
+            # Keep version-bound evidence after the temporary compiler work is cleaned.
+            build_folder = project.meta / "builds" / attempt
+            build_folder.mkdir(parents=True, exist_ok=True)
+            retained_log = build_folder / "build.log"
+            shutil.copyfile(log, retained_log)
+            data["log_sha256"] = hashlib.sha256(retained_log.read_bytes()).hexdigest()
         if data["verdict"] == "pass":
             build_folder = project.meta / "builds" / attempt
-            build_folder.mkdir(parents=True)
+            build_folder.mkdir(parents=True, exist_ok=True)
             for name, source in outputs.items():
                 shutil.copyfile(source, build_folder / name)
                 data["artifacts"][name] = {"path": str(build_folder / name), "sha256": hashlib.sha256(source.read_bytes()).hexdigest(), "bytes": source.stat().st_size}

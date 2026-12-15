@@ -33,11 +33,17 @@ def stage_evidence(coordinator, ref):
                        'issues': report.get('issues', [])[:24],
                        'diagnostics': list(dict.fromkeys(report.get('diagnostics', [])))[:40]})
     checks = checks[-4:]
-    return {'handoff_ref': ref, 'stage': handoff['stage'], 'status': handoff['status'],
+    row = {'handoff_ref': ref, 'stage': handoff['stage'], 'status': handoff['status'],
             'project_id': handoff.get('project_id'), 'revision': (checks[-1]['version'] if checks else result.get('project_version')),
             'error_code': detail.get('error_code') or handoff.get('error_code'),
             'summary': result['summary'], 'blockers': result.get('blockers', []),
-            'verification_plan_ref': result.get('verification_plan_ref'), 'checks': list(reversed(checks))}
+            'verification_plan_ref': result.get('verification_plan_ref'),
+            'review_report_ref': result.get('review_report_ref'), 'checks': list(reversed(checks))}
+    if handoff['stage'] == 'generation':
+        row.update({key: detail[key] for key in
+            ('implementation_notes', 'change_summary', 'repair_responses', 'repair_response_basis')
+            if key in detail})
+    return row
 
 
 def repair_evidence(coordinator, ref, revision):
@@ -113,6 +119,22 @@ def simulation_evidence(project, ref, filename, offset, limit):
         report = current_report(project, state)
         status = project.validation_status(state)
         version = state['version']
+        if (status.get('evaluation') or {}).get('producer') in {'agent3_review', 'mcp_observation'}:
+            evaluation = status['evaluation']
+            observations = evaluation.get('observations', [])
+            if evaluation.get('review_ref'):
+                from ..projects.review_status import load_review
+                reviewed, _ = load_review(project, evaluation['review_ref'])
+                observations = [
+                    {k: o.get(k) for k in ('observation_id', 'adapter_attempt', 'execution_status', 'files')}
+                    for o in reviewed.get('simulation_observations', [])]
+            if filename is not None:
+                raise WorkflowError('INVALID_REFERENCE', 'Agent3观测请使用返回的adapter_attempt作为ref，不能猜测属于哪次会话。')
+            return {'version': version, **status, 'observations': observations,
+                    'files': [], 'instruction': (
+                        '当前已有有效MCP观测，但尚无当前修订的正式审查结论，不得判通过或读取未提交草稿作为报告。'
+                        if evaluation.get('producer') == 'mcp_observation' else '当前结论来自正式Agent3审查。')
+                    + '原始文件按observations.adapter_attempt及files读取。'}
         if not report:
             return {'version': version, 'simulation': 'not_run', 'behavior': 'not_run', 'files': []}
         files = report.get('evidence_sha256', {})
@@ -142,35 +164,50 @@ def read_task_evidence(coordinator, kind, ref, filename, offset, limit,
             result = record['result']
             runs.append({'stage': stage, 'handoff_ref': ident, 'status': record['status'],
                          'project_version': result.get('project_version'), 'has_detail': bool(result.get('detail_ref')),
-                         'plan_ref': result.get('verification_plan_ref')})
+                         'plan_ref': result.get('verification_plan_ref'),
+                         'review_report_ref': result.get('review_report_ref')})
         return {'latest_attempts': runs, 'recent_handoff_refs': state['recent_runs'],
                 'project_version': p['version'] if p else None,
                 'files': [f['path'] for f in p['files']] if p else [],
                 'simulation': p['simulation'] if p else 'not_run', 'behavior': p['behavior'] if p else 'not_run',
-                'simulation_execution_enabled': False}
+                'evaluation': p.get('evaluation') if p else None,
+                'simulation_execution_enabled': coordinator.simulation_authorization()['enabled'],
+                'simulation_authorization': coordinator.simulation_authorization()}
     if kind == 'stage':
         row = stage_evidence(coordinator, ref)
         current = project.get()['version'] if project else None
         last_check = (row['checks'] or [{}])[0]
         if filename == 'build.log':
-            from ..adapters.compiler import MAX_LOG
+            from ..adapters.compiler import MAX_LOG, build_workspace
             from ..projects.service import ROOT
             check = next((c for c in row['checks'] if c['step'] == 'build'), {})
             attempt = check.get('attempt') or ''
             if not project or row['project_id'] != project.id or not re.fullmatch(r'[a-f0-9]{32}', attempt):
                 raise WorkflowError('INVALID_REFERENCE', '该阶段没有本工程的编译日志引用。')
-            path = safe_path(ROOT / 'temp' / 'builds', f'{project.id}/{attempt}/build.log')
+            # Prefer retained evidence; accept new short workdirs and legacy logs.
+            candidates = [
+                safe_path(project.meta, f'builds/{attempt}/build.log'),
+                safe_path(ROOT / 'temp' / 'builds',
+                          build_workspace(project.id, attempt).relative_to(ROOT / 'temp' / 'builds').as_posix() + '/build.log'),
+                safe_path(ROOT / 'temp' / 'builds', f'{project.id}/{attempt}/build.log')]
+            path = next((p for p in candidates if p.is_file()), candidates[0])
             if not path.is_file() or path.stat().st_size > MAX_LOG:
                 raise WorkflowError('EVIDENCE_UNAVAILABLE', '编译日志已清理或超出读取上限。')
             return {'handoff_ref': ref, 'version': check['version'], 'current_project_version': current,
                     **page(path.read_text('utf8', errors='replace'), offset, limit)}
         if filename is not None:
-            if filename != 'plan.json' or not row['verification_plan_ref']:
-                raise WorkflowError('INVALID_REFERENCE', '仅验证阶段可读取已登记的plan.json。')
-            plan = coordinator.store.record(coordinator.task_id, row['verification_plan_ref'])
-            if plan.get('kind') != 'verification_plan' or plan.get('stage_run_id') != ref:
-                raise WorkflowError('INVALID_REFERENCE', '验证计划与阶段交接不匹配。')
-            row = plan
+            if filename == 'review.json' and row['review_report_ref']:
+                from ..stages.project_review_records import checked_review
+                row = checked_review(coordinator, row['review_report_ref'])
+                if row['stage_run_id'] != ref:
+                    raise WorkflowError('INVALID_REFERENCE', '工程审查报告与阶段交接不匹配。')
+            elif filename == 'plan.json' and row['verification_plan_ref']:
+                plan = coordinator.store.record(coordinator.task_id, row['verification_plan_ref'])
+                if plan.get('kind') != 'verification_plan' or plan.get('stage_run_id') != ref:
+                    raise WorkflowError('INVALID_REFERENCE', '验证计划与阶段交接不匹配。')
+                row = plan
+            else:
+                raise WorkflowError('INVALID_REFERENCE', '仅审查阶段可读取已登记的review.json或旧plan.json。')
         if filename is None:
             return {**row, 'current_project_version': current, 'last_check_revision': last_check.get('version'),
                     'repair_action': repair_action(coordinator, ref), 'unit': 'structured',

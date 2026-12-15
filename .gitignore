@@ -34,6 +34,11 @@ workspace/.chat/
 /docs/architecture/*
 !/docs/architecture/README.md
 !/docs/architecture/OVERVIEW.md
+!/docs/architecture/VERIFICATION_ROADMAP.md
+!/docs/architecture/AGENT3_TOOLS.md
+!/docs/architecture/EXPERIMENT_QUALITY.md
+!/docs/architecture/LANGGRAPH_CREATE_FLOW_PROPOSAL.svg
+!/docs/architecture/LANGGRAPH_CREATE_QUALIFICATION.md
 
 # Installed toolchains, downloaded reference checkout and UI runtime caches
 /pio/

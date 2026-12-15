@@ -90,7 +90,9 @@ class MCPStorageTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((Path(report['evidence_directory'])/'manifest.json').exists())
         self.assertEqual(report['version'], 3)
         self.assertEqual(report['full_project_acceptance'], 'not_evaluated')
-        self.assertEqual(self.p.get()['behavior'], 'not_run')
+        self.assertEqual(self.p.get()['behavior'], 'unverified')
+        # This transport fixture has no successful start record; it cannot prove observation.
+        self.assertEqual(self.p.get()['simulation'], 'execution_failed')
         self.assertFalse((self.p.meta/'simulation.json').exists())
         with self.assertRaises(ProjectError):
             await inspect(self.p, 2, [{"operation": "wokwi_get_status"}])

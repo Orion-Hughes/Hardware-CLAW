@@ -16,8 +16,8 @@
   <main>
     <div class="page-heading">
       <div><p class="eyebrow">LOCAL DEPLOYMENT</p><h1>固件烧录</h1>
-        <p class="muted">选择工程、检查固件，再确认写入开发板。全部操作在本机完成，不调用 LLM。</p></div>
-      <span class="badge">仅本机 · 人工确认</span>
+        <p class="muted">选择工程与设备，准备固件后点击烧录。全部操作在本机完成，不调用 LLM。</p></div>
+      <span class="badge">仅本机 · 手动烧录</span>
     </div>
     <div id="notice" class="notice" role="alert" hidden></div>
     <div class="layout">
@@ -44,14 +44,10 @@
           <div class="field">
             <label for="board-select">目标板卡 / 构建配置</label>
             <select id="board-select"><option value="">请选择并核对目标配置</option></select>
-            <p class="hint">烧录单独构建 N32R16V：32MB OPI Flash / 16MB OPI PSRAM。按采购记录配置，尚未实物验证；日志使用 USB 转串口（UART0），屏幕等外设仍须核对。</p>
+            <p class="hint">独立构建 N32R16V：32MB OPI Flash / 16MB OPI PSRAM。日志使用 USB 转串口（UART0）；其他板卡需对应配置，外设参数不会在烧录时自动转换。</p>
           </div>
           <label class="check"><input id="rebuild" type="checkbox" checked><span>准备前重新检查并编译<span class="hint">生成独立实物固件；不修改源码、不覆盖 Wokwi 固件和旧导出。</span></span></label>
-          <div class="review">
-            <label class="check"><input id="hardware-reviewed" type="checkbox"><span>我已核对实物板卡、Flash、供电、接线和屏幕规格。</span></label>
-            <label class="check"><input id="risk-reviewed" type="checkbox"><span>我了解烧录会覆盖启动、分区和应用信息，可能使原固件或数据不可用。</span></label>
-            <p class="hint">可以不勾选先编译并查看预览，但只有完成核对后才能烧录。</p>
-          </div>
+          <p class="hint">准备只检查和编译，不连接或写入设备。未选择串口也可以查看固件预览。</p>
           <button id="prepare-button" class="primary full" type="submit" disabled>检查、编译并准备预览</button>
         </form>
       </section>
@@ -67,8 +63,8 @@
             <details><summary>适用范围与风险</summary><ul id="plan-warnings" class="hint"></ul></details>
             <p id="plan-path" class="hint path"></p>
           </div>
-          <button id="flash-button" class="danger full" type="button" disabled>确认并烧录到开发板</button>
-          <p class="hint">只有点击此按钮并通过二次确认，才会真正连接和写入设备。</p>
+          <button id="flash-button" class="danger full" type="button" disabled>烧录到开发板</button>
+          <p class="hint">点击即写入所选设备并复位，不再弹窗确认。会覆盖启动、分区和应用，请勿断开电源或 USB。</p>
         </section>
         <section class="card">
           <div class="card-heading"><span class="number">3</span><h2>进度与日志</h2><button id="cancel-button" class="secondary small" type="button" disabled>取消任务</button></div>
@@ -79,15 +75,7 @@
         </section>
       </div>
     </div>
-    <footer>生成、编译、烧录和功能验收是不同状态。首次实物烧录仍需人工核对，本界面不自动判断硬件功能正确。</footer>
+    <footer>准备不会写入设备，烧录由你点击执行。写入校验通过不代表所有外设功能已验收。</footer>
   </main>
-  <dialog id="confirm-dialog">
-    <h2>确认写入开发板？</h2>
-    <p>这一步会真正连接串口、写入启动与应用镜像并复位设备。请勿断开电源或 USB。</p>
-    <div id="confirm-summary" class="review"></div>
-    <label for="confirm-text">输入“确认烧录”继续</label>
-    <input id="confirm-text" autocomplete="off" placeholder="确认烧录">
-    <div class="dialog-actions"><button id="dismiss-confirm" class="secondary" type="button">返回检查</button><button id="execute-button" class="danger" type="button" disabled>开始真实烧录</button></div>
-  </dialog>
 </body>
 </html>

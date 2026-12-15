@@ -43,7 +43,7 @@ class WebRoutingTests(unittest.IsolatedAsyncioTestCase):
     async def send(self, content):
         await app.respond(SimpleNamespace(content=content))
 
-    async def test_default_routes_to_coordinator_and_followup_reuses(self):
+    async def test_bound_project_is_read_only_after_creation(self):
         await app.start()
         self.create.assert_not_called()
         async def generate(*args, coordinator, **kwargs):
@@ -56,9 +56,9 @@ class WebRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.execute.side_effect = None
         await self.send("把文字颜色改为红色")
         self.create.assert_not_called()
-        coordinator = self.execute.call_args.kwargs['coordinator']
-        self.assertEqual(coordinator.task_id, task_id)
-        self.assertIs(coordinator.project, self.project)
+        self.assertEqual(self.execute.await_count, 1)
+        self.assertEqual(self.state['coordinator_task_id'], task_id)
+        self.assertIs(self.state['project'], self.project)
 
     async def test_removed_modes_and_new_task(self):
         await app.start()
@@ -81,6 +81,14 @@ class WebRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.create.assert_not_called()
         self.execute.assert_not_called()
 
+    async def test_single_final_message_keeps_archive_and_details(self):
+        async def finish(model, question, history, emit, **kwargs):
+            await emit("summary", {"final_text": "需求、生成与验收结果", "project": {"archive":"project.zip"}})
+        self.execute.side_effect = finish
+        with patch.object(app.cl, "File") as file, patch.object(app.cl, "Text") as details:
+            await self.send("创建工程")
+        self.mocks[1].assert_called_once_with(content="需求、生成与验收结果", elements=[details.return_value, file.return_value])
+
     async def test_deployment_commands_are_host_only_and_do_not_create_a_model(self):
         await app.start()
         with patch.object(app, "preview_command", new_callable=AsyncMock, return_value="preview only") as preview:
@@ -90,23 +98,23 @@ class WebRoutingTests(unittest.IsolatedAsyncioTestCase):
         self.execute.assert_not_called()
         app.create_model.assert_not_called()
 
-    async def test_resume_does_not_create_project(self):
+    async def test_removed_project_binding_cannot_adopt_external_project(self):
         await app.start()
         await self.send("/project test-project")
-        await self.send("检查工程")
         self.create.assert_not_called()
-        self.assertIs(self.execute.call_args.kwargs['coordinator'].project, self.project)
+        self.execute.assert_not_awaited()
+        app.ProjectService.open.assert_not_called()
 
     async def test_mcp_preview_uses_verified_path_and_ignores_null_artifacts(self):
         parent = SimpleNamespace(id="parent-step", send=AsyncMock(), update=AsyncMock())
         step = SimpleNamespace(name="read_task_evidence", send=AsyncMock(), update=AsyncMock())
         async def execute(model, question, history, emit, **kwargs):
+            kwargs['coordinator'].project = self.project
             await emit("tool_request", {"id":"image-call", "name":"read_task_evidence", "args":{"kind":"simulation"}})
             await emit("tool_result", {"id":"image-call", "content":json.dumps({"data":{
                 "version":1,"attempt":"a"*32,"evidence_directory":"untrusted-path",
                 "filename":"screenshot-001.png", "image":{"width":10,"height":10}}})})
         self.execute.side_effect = execute
-        await self.send('/project test-project')
         with patch.object(app.cl,"Step",side_effect=[parent, step]), patch.object(app.cl,"Image") as image, patch('hardware_claw.adapters.wokwi_mcp.read_evidence',return_value={"image_path":"verified.png"}) as read:
             await self.send("查看截图")
             self.assertEqual(parent.output, "工具调用 1 次，已返回 1 次")

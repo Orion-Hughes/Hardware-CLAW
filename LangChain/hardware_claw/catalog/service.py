@@ -270,7 +270,15 @@ class KnowledgeCatalog:
             mapping, attrs = sim.get("logical_signal_to_model_pin", {}), sim.get("proposed_attrs", {})
             _require(isinstance(mapping, dict) and isinstance(attrs, dict))
             _require(all(isinstance(v, str) and v in definition["pins"] for v in mapping.values()), "本地信号映射引用了不存在的模拟端点。")
-            _require(set(attrs) <= {a["name"] for a in definition.get("attrs", [])}, "本地属性不在上游定义中。")
+            known_attrs = {a["name"] for a in definition.get("attrs", [])}
+            _require(set(attrs) <= known_attrs, "本地属性不在上游定义中。")
+            if i2c := sim.get("i2c"):
+                _require({"I2C_SDA", "I2C_SCL"} <= mapping.keys()
+                         and mapping["I2C_SDA"] != mapping["I2C_SCL"], "I²C 地址配置缺少独立的 SDA/SCL 映射。")
+                if select := i2c.get("select_high"):
+                    _require(select["pin"] in definition["pins"]
+                             and select["pin"] not in {mapping["I2C_SDA"], mapping["I2C_SCL"]}
+                             and {"POWER", "GROUND"} <= mapping.keys(), "I²C 选址配置需要独立选址脚及供电映射。")
         shared = None
         shared_ref = (record.get("generation_profile") or {}).get("build_profile_ref")
         if include_shared and shared_ref:

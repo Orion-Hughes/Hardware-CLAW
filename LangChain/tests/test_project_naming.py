@@ -25,6 +25,15 @@ class ProjectNamingTests(unittest.TestCase):
         self.assertEqual(hardware_slug("task-1234567890", "请做一个嵌入式系统"), "hardware")
         self.assertEqual(task_slug("task-1234567890", "请做一个嵌入式系统"), "embedded_task")
 
+    def test_generic_title_normalizes_ascii_tokens_in_requirements(self):
+        for requirement in ("请生成 Pico W + PWM 调光", "ABCDEFGHIJKLMNO ABCDEFGHIJKLMNO ABCDEFGHIJKLMNO"):
+            with self.subTest(requirement=requirement):
+                slug = task_slug("web-project", requirement)
+                self.assertRegex(slug, r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
+                self.assertLessEqual(len(slug), 32)
+                self.assertRegex(build_project_id("web-project", requirement, "user"),
+                                 r"^user-hardware-[a-z0-9-]+-[0-9a-f]{6}$")
+
     def test_service_persists_tester_and_opens_new_id(self):
         with tempfile.TemporaryDirectory() as directory:
             project = ProjectService.create(

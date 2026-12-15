@@ -1,4 +1,5 @@
 langchain>=1,<2
+langgraph==1.2.17
 langchain-deepseek>=1,<2
 chainlit==2.12.0
 mcp==1.30.0

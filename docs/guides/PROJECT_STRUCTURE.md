@@ -12,7 +12,7 @@ Hardware-CLAW/
     Agent-Service.ps1                本机服务生命周期
     requirements*.txt                依赖范围及版本快照
     hardware_claw/
-      runtime.py / api_config.py     请求入口、集中模型配置
+      create_runtime.py / api_config.py 新建入口、集中模型配置
       coordinator/                   主协调、任务状态、证据读取
       stages/                        三个子Agent及生成收尾
       tools/                         工具与技能注册/加载
@@ -37,7 +37,7 @@ Hardware-CLAW/
 
 ## 一次任务
 
-输入 → 主协调 → 选型与资料 → 接线/源码 → 提交候选 → 静态检查 → 编译/有限反馈修复 → VS Code导出；按任务委派Agent3生成测试计划。详情见[架构](../architecture/OVERVIEW.md)。
+输入 → 选型 → 接线/源码与观测声明 → 候选检查、编译、导出 → 静态筛查、需求勘察与功能审查 → 按证据派修或补证 → 汇总交付。详情见[架构](../architecture/OVERVIEW.md)。
 
 ## 运行记录
 
@@ -54,7 +54,13 @@ workspace/
       build.json                   仿真构建报告
       build-physical.json          N32R16V实物构建报告
       builds/                      分开保存的编译工件
-      verification_plans/          已委派的验证计划
+      reviews/<run>/               一次工程审查，按修订绑定
+        static-handoff.json        基础筛查及实际读取范围
+        discovery.json             单看原始要求提出的风险与对照建议
+        review-draft.json          行为、审查项、实验覆盖等过程数据
+        simulation/                计划、独立复核、实际尝试及证据（如有）
+        review.json / review.md    正式审查；中断时可能只有部分报告或草稿
+      verification_plans/          旧独立规划器产物，不是当前报告入口
       uploads/                     预览、网页任务、真实执行记录
     exports/v<version>/simulation/  VS Code仿真交付
 ```

@@ -70,6 +70,11 @@
       "ADDRESS_SELECT": "AD0"
     },
     "proposed_attrs": {},
+    "i2c": {
+      "default_address": 104,
+      "select_high": { "pin": "AD0", "high_address": 105 },
+      "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
+    },
     "backend": "wokwi",
     "upstream_definition_ref": "upstream/wokwi-diagram-lint/parts/wokwi-mpu6050.json",
     "simulation_test": "not_run",
@@ -196,6 +201,12 @@
       }
     ],
     "guidance": [
+      {
+        "ref": "guidance/mpu6050-event-validity.md",
+        "purpose": "固定驱动的初始化与事件读取语义；getEvent 返回值不验证 I²C 读取。",
+        "read_when": "implementation",
+        "load": "essential"
+      },
       {
         "ref": "guidance/usage-boundaries.md",
         "purpose": "解释资料可信范围、引脚映射和仿真/实物区别。",

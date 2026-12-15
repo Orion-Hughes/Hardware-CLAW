@@ -29,6 +29,8 @@ PROFILE = {
     "psram_physical_bytes": 16 * 1024 * 1024,
     "partitions": "large_fat_32MB.csv",
     "serial": "UART0 / USB-to-UART bridge; native USB CDC is not enabled",
+    # Defaults for an arbitrary future device, not a global hardware verdict.
+    # A completed physical run is recorded separately from this build profile.
     "physical_identity": "purchase_record_not_verified",
     "hardware_test": "not_run",
 }

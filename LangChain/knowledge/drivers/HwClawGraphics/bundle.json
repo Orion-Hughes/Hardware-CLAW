@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "library_name": "HwClawGraphics",
-  "version": "0.1.0",
+  "version": "0.3.0",
   "origin": {"maintenance": "hardware_claw_local_bundle"},
   "install": {
     "destination": "lib/HwClawGraphics",
@@ -13,6 +13,8 @@
     {"path": "src/HwClawGraphics.cpp", "role": "source"},
     {"path": "src/HwClawGraphics.h", "role": "optional_header"},
     {"path": "src/HwClawSpiBitmap.h", "role": "optional_header"},
-    {"path": "README.md", "role": "usage_reference"}
+    {"path": "README.md", "role": "usage_reference"},
+    {"path": "components/text-and-status.md", "role": "usage_reference"},
+    {"path": "components/progress-and-clock.md", "role": "usage_reference"}
   ]
 }

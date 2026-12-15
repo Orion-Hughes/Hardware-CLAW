@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1220 1540" width="1220" height="1540" role="img" aria-labelledby="title desc" xml:lang="zh-CN">
+  <title id="title">Hardware-CLAW：从新建工程到功能验收</title>
+  <desc id="desc">新建工程的 LangGraph 执行图。左列是执行步骤，右列是程序维护的交接数据。需求经过选型、接线、固件、构建、静态与功能审查。有可执行修复交接时，主图才派回 Agent2；证据不足不算通过。</desc>
+  <defs>
+    <marker id="down" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#405469" d="M0 0 10 5 0 10z"/></marker>
+    <marker id="back" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path fill="#ad531b" d="M0 0 10 5 0 10z"/></marker>
+    <style>
+      text {font-family:"Microsoft YaHei","Noto Sans CJK SC",sans-serif;fill:#183348}
+      .head {font-size:32px;font-weight:bold}.sub {font-size:17px;fill:#506679}
+      .label {font-size:15px;fill:#395365;font-weight:bold}.name {font-size:21px;font-weight:bold}
+      .body {font-size:17px}.fact {font-size:17px;fill:#285244}
+      .agent {fill:#edf3ff;stroke:#7a99d1}.host {fill:#dcf1e9;stroke:#75a48d}
+      .handoff {fill:#f3f7f5;stroke:#c6d8cd}.stop {fill:#fff5e8;stroke:#c7935d}
+      .flow {stroke:#405469;stroke-width:2;fill:none;marker-end:url(#down)}
+      .repair {stroke:#ad531b;stroke-width:2;stroke-dasharray:6 4;fill:none;marker-end:url(#back)}
+      .record {stroke:#9ab3a9;stroke-width:2}
+    </style>
+  </defs>
+  <rect width="1220" height="1540" fill="#fbfcfd"/>
+  <text x="44" y="53" class="head">Hardware-CLAW｜从新建工程到功能验收</text>
+  <text x="45" y="87" class="sub">LangGraph 实现审阅图　／　唯一入口：新建工程　／　橙色回路：内部修复，不是另一个用户模式</text>
+  <text x="135" y="136" class="label">执行顺序 ↓　蓝框：模型判断　 绿框：程序执行</text>
+  <text x="662" y="136" class="label">同一行是该节点的交接记录 · 由宿主程序保存和传递</text>
+  <!-- Candidate diagnostics stay within the build subgraph; review findings go via the coordinator. -->
+  <path class="repair" d="M135 1053 H64 V444 H134"/>
+  <text transform="translate(45 965) rotate(-90)" class="label" style="fill:#984a1d">主图派回 Agent2 · 复用或修订接线，再提交新版本</text>
+  <path class="repair" d="M135 678 H103 V635 H134"/>
+
+  <g transform="translate(0 151)">
+    <rect x="135" width="490" height="84" rx="5" class="host"/><line x1="625" y1="42" x2="650" y2="42" class="record"/><rect x="650" width="530" height="84" rx="7" class="handoff"/>
+    <text x="155" y="33" class="name">01　主图程序｜接收新建需求</text><text x="155" y="63" class="body">保留用户原文并启动选型，不另调模型决定下一步。</text>
+    <text x="670" y="33" class="fact">保存任务 ID、用户需求原文；拒绝覆盖已有工程。</text><text x="670" y="63" class="fact">主图传阶段、修订和交接引用，不转发整段子对话。</text>
+  </g>
+  <path class="flow" d="M380 235 V255"/>
+  <g transform="translate(0 258)">
+    <rect x="135" width="490" height="84" rx="12" class="agent"/><line x1="625" y1="42" x2="650" y2="42" class="record"/><rect x="650" width="530" height="84" rx="7" class="handoff"/>
+    <text x="155" y="33" class="name">02　Agent1｜选择器件</text><text x="155" y="63" class="body">按需求选择板卡与外设，说明选择理由。</text>
+    <text x="670" y="33" class="fact">核对器件 ID、硬件卡来源、依赖及适用版本。</text><text x="670" y="63" class="fact">输出选型清单；此时没有接线，也没有 GPIO 表。</text>
+  </g>
+  <path class="flow" d="M380 342 V384"/>
+  <text x="650" y="372" class="label">Agent2 子图 · 按阶段提供资料，需要时可回读原件</text>
+  <g transform="translate(0 388)">
+    <rect x="135" width="490" height="88" rx="12" class="agent"/><line x1="625" y1="44" x2="650" y2="44" class="record"/><rect x="650" width="530" height="88" rx="7" class="handoff"/>
+    <text x="155" y="34" class="name">03　Agent2｜提出或复用接线设计</text><text x="155" y="65" class="body">模型只提器件端点、引脚和总线，不直接写工程。</text>
+    <text x="670" y="34" class="fact">程序核对选型与端点，生成 diagram.json 和 GPIO 表。</text><text x="670" y="65" class="fact">接线交接绑定工程、设计版本及图纸摘要；过期拒用。</text>
+  </g>
+  <path class="flow" d="M380 476 V496"/>
+  <g transform="translate(0 500)">
+    <rect x="135" width="490" height="88" rx="12" class="agent"/><line x1="625" y1="44" x2="650" y2="44" class="record"/><rect x="650" width="530" height="88" rx="7" class="handoff"/>
+    <text x="155" y="34" class="name">04　Agent2｜编写固件并提交候选</text><text x="155" y="65" class="body">按需求规划状态和模块，使用确定的接口写代码。</text>
+    <text x="670" y="34" class="fact">输入：需求、GPIO 表、器件参数、固定库和 API 入口。</text><text x="670" y="65" class="fact">输出：源码、配置、README；程序记录实际改动。</text>
+  </g>
+  <path class="flow" d="M380 588 V609"/>
+  <g transform="translate(0 613)">
+    <rect x="135" width="490" height="88" rx="5" class="host"/><line x1="625" y1="44" x2="650" y2="44" class="record"/><rect x="650" width="530" height="88" rx="7" class="handoff"/>
+    <text x="155" y="34" class="name">05　程序｜检查并构建候选版本</text><text x="155" y="65" class="body">绑定修订 → 结构检查 → 编译 → 导出仿真产物。</text>
+    <text x="670" y="34" class="fact">保存候选版本、构建日志、产物和可执行的诊断。</text><text x="670" y="65" class="fact">可修诊断在本节点限次修正并重检；导出后才送审。</text>
+  </g>
+  <path class="flow" d="M380 701 V746"/>
+  <text x="650" y="733" class="label">Agent3 子图 · 三个只读节点；只有功能审查能请求仿真</text>
+  <g transform="translate(0 750)">
+    <rect x="135" width="490" height="88" rx="12" class="agent"/><line x1="625" y1="44" x2="650" y2="44" class="record"/><rect x="650" width="530" height="88" rx="7" class="handoff"/>
+    <text x="155" y="34" class="name">06　Agent3-A｜静态筛查</text><text x="155" y="65" class="body">核对接线、接口配置和交付；不登记行为，不仿真。</text>
+    <text x="670" y="34" class="fact">static-handoff.json：修订、基础检查、读取范围和问题。</text><text x="670" y="65" class="fact">读过源码有记录，不等于模型的分析已被证实。</text>
+  </g>
+  <path class="flow" d="M380 838 V863"/>
+  <g transform="translate(0 867)">
+    <rect x="135" width="490" height="99" rx="12" class="agent"/><line x1="625" y1="49" x2="650" y2="49" class="record"/><rect x="650" width="530" height="99" rx="7" class="handoff"/>
+    <text x="155" y="31" class="name">07　需求勘察 → 功能审查</text><text x="155" y="59" class="body">从原需求找行为；编排操作和观测，独立复核计划。</text><text x="155" y="82" class="body">获准后采证；解释外部输出，修后复查相关行为。</text>
+    <text x="670" y="31" class="fact">程序提供原需求、本版产物、可用通道与权限。</text><text x="670" y="59" class="fact">记录刺激、仿真时间和原始串口／引脚／波形／画面。</text><text x="670" y="82" class="fact">未触发或不可观测 → 未验证，不当作通过或固件缺陷。</text>
+  </g>
+  <path class="flow" d="M380 966 V993"/>
+  <g transform="translate(0 997)">
+    <rect x="135" width="490" height="100" rx="5" class="host"/><line x1="625" y1="50" x2="650" y2="50" class="record"/><rect x="650" width="530" height="100" rx="7" class="handoff"/>
+    <text x="155" y="32" class="name">08　主图程序｜核对报告并决定下一步</text><text x="155" y="60" class="body">按修订核对覆盖、证据引用和上轮问题的变化。</text><text x="155" y="84" class="body">只给 Agent2 派有依据的修复；两个子 Agent 不直聊。</text>
+    <text x="670" y="32" class="fact">修复交接：问题、证据引用、任务版本、工程修订。</text><text x="670" y="60" class="fact">新修订重新构建和复核；旧观察不作新版本证明。</text><text x="670" y="84" class="fact">生成诊断、审查报告各可触发一次主图派修。</text>
+  </g>
+  <text x="650" y="1124" class="label">证据不足：07 内可继续观测；报告提交后，主图不会自动重启实验。</text>
+  <path class="flow" d="M380 1097 V1140"/>
+  <rect x="135" y="1144" width="1045" height="108" rx="10" class="stop"/>
+  <text x="155" y="1178" class="name">09　主 Agent｜交付工程和验收结果</text>
+  <text x="155" y="1207" class="body">总体与功能均 pass → verified。否则最多交付 checked_artifacts；有 fail 记失败，其余未证实记阻塞。</text>
+  <text x="155" y="1233" class="body">选型或审查未完成 → 停止；生成未完成 → 有可用修复则派修，否则停止。工程可打开不等于功能通过。</text>
+  <text x="135" y="1293" class="label">迁移验收顺序 · 以下是开发测试，不是用户模式；各节点先独立确认，再统计真实运行。</text>
+  <g transform="translate(135 1310)">
+    <rect width="328" height="110" rx="8" class="handoff"/>
+    <text x="16" y="31" class="name">① 生成链路 ≥ 10 次</text>
+    <text x="16" y="61" class="body">从需求运行到 05，暂不调 Agent3。</text>
+    <text x="16" y="87" class="body">检查各阶段交接、编译与导出。</text>
+  </g>
+  <g transform="translate(493 1310)">
+    <rect width="328" height="110" rx="8" class="handoff"/>
+    <text x="16" y="31" class="name">② 完整链路 ≥ 3 次</text>
+    <text x="16" y="61" class="body">从新建运行至交付，启用 Agent3。</text>
+    <text x="16" y="87" class="body">核对原始观测能否支撑最终结论。</text>
+  </g>
+  <g transform="translate(850 1310)">
+    <rect width="330" height="110" rx="8" class="handoff"/>
+    <text x="16" y="31" class="name">③ 故障修复闭环 ≥ 2 次</text>
+    <text x="16" y="61" class="body">在副本注错，不向 Agent 提示答案。</text>
+    <text x="16" y="87" class="body">须检出、派修，并在新版本复核。</text>
+  </g>
+  <path class="flow" d="M465 1366 H488"/><path class="flow" d="M823 1366 H845"/>
+  <text x="135" y="1460" class="label">实现边界（本次审图快照）</text>
+  <text x="135" y="1488" class="body">已接入代码：主图、Agent2 三节点、Agent3 三节点。仅生成的测试在 05 后直达 09，不运行仿真。</text>
+  <text x="135" y="1516" class="sub">以上次数是验收门槛。构建通过、完成审查、功能通过分别统计；原始结果保存在每次测试的记录中。</text>
+</svg>

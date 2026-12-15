@@ -28,12 +28,17 @@ from ..catalog import KnowledgeCatalog
 from .. import limits
 from .mcp_backend import select_backend
 from .png_evidence import decode_png, png_info
+from .vcd_evidence import vcd_info
+from .serial_window import SerialCursor, SerialScopes, observe, window_summary
 
 TESTED_CLI_VERSION = "0.29.0"
 CALL_TIMEOUT = limits.MCP_CALL_SECONDS
 SESSION_TIMEOUT = limits.MCP_SESSION_SECONDS
 MAX_EVIDENCE_BYTES = limits.MCP_EVIDENCE_BYTES
 PLAN = {"mode": "official_mcp_v1", "scope": "interactive observations; no functional acceptance"}
+READ_OPERATIONS = {"wokwi_read_serial", "wokwi_read_pin", "wokwi_get_status",
+                   "wokwi_take_screenshot", "wokwi_export_vcd", "read_resource",
+                   "list_tools", "list_resources"}
 
 
 def decode_result(raw, operation):
@@ -148,17 +153,40 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                         if init.serverInfo.version != backend["version"]:
                             fail("MCP_VERSION_UNTESTED", "Wokwi MCP版本变化，请重新验证接口后再启用。")
                         resource_uris = {r.name: str(r.uri) for r in resources.resources if r.name in {"diagram.json", "wokwi.toml"}}
+                        reactive = any(a.operation in {"wait_serial", "sample_serial"} for a in actions)
+                        scopes = SerialScopes(actions)
 
-                        async def call(operation, arguments):
-                            number = len(records)
+                        async def serial_snapshot():
+                            response = await session.call_tool("wokwi_read_serial", {"clear": False})
+                            blocks = response.content
+                            if response.isError or len(blocks) != 1 or blocks[0].type != "text":
+                                raise ValueError("invalid_serial_response")
+                            return "" if blocks[0].text == "No serial output" else blocks[0].text
+
+                        async def call(operation, arguments, *, slot=None):
+                            nonlocal used_bytes
+                            number = len(records) if slot is None else slot
                             begin = time.monotonic()
                             record = {"operation": operation, "arguments": arguments,
                                       "elapsed_start_seconds": round(begin - started, 3), "status": "pending"}
-                            records.append(record)
+                            if slot is None:
+                                records.append(record)
+                            else:
+                                record.update(records[slot]["schedule"])
+                                records[slot] = record
                             atomic_json(work / "progress.json", result)
-                            if operation == "wait":
+                            if operation in {"wait_serial", "sample_serial"}:
+                                cursor = (SerialCursor() if slot is not None and "since_action" not in arguments
+                                          else scopes.cursor(operation, arguments))
+                                window = await observe(cursor, serial_snapshot, operation, arguments)
+                                raw = {"structuredContent": window}
+                            elif operation == "wait":
                                 await asyncio.sleep(arguments["milliseconds"] / 1000)
                                 raw = {"content": [{"type": "text", "text": "Host wait completed; simulated time may differ."}]}
+                            elif operation in {"list_tools", "list_resources"}:
+                                listing_result = await (session.list_tools() if operation == "list_tools" else session.list_resources())
+                                raw = {"structuredContent": listing_result.model_dump(mode="json"),
+                                       "content": [{"type": "text", "text": "Live MCP inventory; not hardware behavior evidence."}]}
                             elif operation == "read_resource":
                                 name = arguments["name"]
                                 if name not in resource_uris:
@@ -166,6 +194,9 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                 try:
                                     response = await session.read_resource(resource_uris[name])
                                     raw = response.model_dump(mode="json", by_alias=True)
+                                    if (len(response.contents) != 1 or getattr(response.contents[0], "text", None)
+                                            != (work/name).read_bytes().decode("utf-8")):
+                                        fail("MCP_RESOURCE_MISMATCH", "资源内容与绑定快照不一致。")
                                     # Keep resource text in evidence, not reinsert entire diagram into context.
                                     raw["content"] = [{"type": "text", "text": f"Resource {name} saved to evidence."}]
                                 except McpError as exc:
@@ -194,12 +225,29 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                     bound = {"projectPath": str(work)}
                                 if operation == "wokwi_export_vcd":
                                     bound = {"outputPath": str(work / f"waveform-{number:03d}.vcd")}
-                                response = await session.call_tool(operation, bound)
-                                raw = response.model_dump(mode="json", by_alias=True)
+                                try:
+                                    if number - 1 in scopes.watermarks and operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                        scopes.mark_input(number - 1, await serial_snapshot())
+                                        record["serial_watermark"] = "before_stimulus"
+                                    response = await session.call_tool(operation, bound)
+                                    raw = response.model_dump(mode="json", by_alias=True)
+                                    if reactive and not response.isError and (operation in {
+                                            "wokwi_restart_simulation", "wokwi_start_simulation"} or
+                                            operation == "wokwi_read_serial" and arguments.get("clear")):
+                                        scopes.latest.mark("")
+                                except McpError as exc:
+                                    raw = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
                             evidence_name = f"response-{number:03d}.json"
                             persist(evidence_name, raw)
                             raw = json.loads(json.dumps(raw, ensure_ascii=False).replace(token, "[REDACTED]"))
                             record.update(decode_result(raw, operation))
+                            if operation in {"wait_serial", "sample_serial"}:
+                                record["window_outcome"] = window["outcome"]
+                                record["window_summary"] = window_summary(window, arguments)
+                                if window["outcome"] not in {"triggered", "window_complete"}:
+                                    record["status"] = "inconclusive"
+                                elif operation == "sample_serial" and not window["samples"]:
+                                    record["status"] = "no_data"
                             record.update(evidence=evidence_name, duration_seconds=round(time.monotonic() - begin, 3))
                             if operation == "wokwi_take_screenshot" and record["status"] == "ok":
                                 images = [c for c in raw.get("content", []) if c.get("type") == "image" and c.get("mimeType") == "image/png"]
@@ -209,6 +257,9 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                     try:
                                         image_data, info = decode_png(images[0]["data"])
                                         filename = f"screenshot-{number:03d}.png"
+                                        used_bytes += len(image_data)
+                                        if used_bytes > MAX_EVIDENCE_BYTES:
+                                            fail("MCP_OUTPUT_LIMIT", "PNG与原始证据合计超过会话预算。")
                                         (work / filename).write_bytes(image_data)
                                         record.update(artifact=filename, image=info, text="完整PNG已保存；图片内容尚未经过视觉验收。")
                                     except (ValueError, KeyError) as exc:
@@ -220,17 +271,86 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                     record.update(status="no_data", reason="No waveform file returned; analyzer and samples are required.")
                                 if vcd.is_file() and vcd.stat().st_size > MAX_EVIDENCE_BYTES:
                                     fail("MCP_OUTPUT_LIMIT", "VCD超过输出预算。")
+                                if vcd.is_file() and record["status"] == "ok":
+                                    try:
+                                        record["waveform"] = vcd_info(vcd.read_text("utf8"))
+                                    except (ValueError, UnicodeError):
+                                        record.update(status="no_data", reason="VCD lacks valid declarations or samples")
                             atomic_json(work / "progress.json", result)
                             return record
 
-                        first = await call("wokwi_start_simulation", {})
-                        if first["status"] != "ok":
-                            result["execution_status"] = "tool_error"
-                        else:
-                            for action in actions:
-                                await call(action.operation, action.arguments)
-                            await call("wokwi_stop_simulation", {})
-                            result["execution_status"] = "completed_with_gaps" if any(r["status"] != "ok" for r in records) else "completed"
+                        observers = []
+
+                        async def scheduled(action, slot, due):
+                            try:
+                                await asyncio.sleep(max(0, due - time.monotonic()))
+                                return await call(action.operation, action.arguments, slot=slot)
+                            except asyncio.CancelledError:
+                                records[slot]["status"] = "cancelled"
+                                raise
+                            except Exception:
+                                records[slot]["status"] = "tool_error"
+                                raise
+
+                        try:
+                            first = await call("wokwi_start_simulation", {})
+                            if first["status"] != "ok":
+                                result["execution_status"] = "tool_error"
+                                result["halt"] = {"action_index": None, "operation": first["operation"],
+                                                  "reason": first["status"], "skipped_action_count": len(actions)}
+                            else:
+                                anchor = None
+                                completed_at = time.monotonic()
+                                for i, action in enumerate(actions):
+                                    if action.offset_ms is not None:
+                                        # Reserve the declared evidence index before starting a concurrent RPC.
+                                        # Completion order must not shift any later read or serial watermark.
+                                        slot = len(records)
+                                        due = completed_at + action.offset_ms / 1000
+                                        records.append({"operation": action.operation, "status": "scheduled",
+                                                        "arguments": action.arguments,
+                                                        "schedule": {"after_index": anchor, "offset_ms": action.offset_ms,
+                                                                     "due_seconds": round(due - started, 3)}})
+                                        observers.append(asyncio.create_task(scheduled(action, slot, due)))
+                                        continue
+                                    record = await call(action.operation, action.arguments)
+                                    anchor, completed_at = i, time.monotonic()
+                                    window = action.operation in {"wait_serial", "sample_serial"}
+                                    if (window and record["status"] != "ok") or (
+                                            record["status"] == "tool_error" and action.operation not in READ_OPERATIONS):
+                                        # A finished but empty sample window did not supply the required data.
+                                        reason = record.get("window_outcome") if record["status"] == "inconclusive" else None
+                                        result["halt"] = {"action_index": i, "operation": action.operation,
+                                                          "reason": reason or record["status"],
+                                                          "skipped_action_count": len(actions) - i - 1}
+                                        break  # Never fire downstream actions after a missed prerequisite.
+                                if observers and not result.get("halt"):
+                                    await asyncio.gather(*observers)
+                                result["execution_status"] = "completed_with_gaps" if any(r["status"] != "ok" for r in records) else "completed"
+                        finally:
+                            for observer in observers:
+                                observer.cancel()
+                            if observers:
+                                await asyncio.gather(*observers, return_exceptions=True)
+                                for r in records:
+                                    if r["status"] == "scheduled":
+                                        r["status"] = "cancelled"
+                            # Best-effort stop on exceptions, timeout and cancellation too.
+                            # The SDK stdio contexts subsequently close the server process.
+                            # An acknowledgement is not independent proof of remote shutdown.
+                            try:
+                                stopped = await asyncio.wait_for(call("wokwi_stop_simulation", {}),
+                                                                 timeout=limits.MCP_CLEANUP_SECONDS)
+                                result["cleanup_status"] = "stop_acknowledged" if stopped["status"] == "ok" else "stop_unconfirmed"
+                                if stopped["status"] != "ok" and result["execution_status"] == "completed":
+                                    result["execution_status"] = "completed_with_gaps"
+                            except asyncio.CancelledError:
+                                result["cleanup_status"] = "stop_unconfirmed"
+                                raise
+                            except Exception:
+                                result["cleanup_status"] = "stop_unconfirmed"
+                                if result["execution_status"] == "completed":
+                                    result["execution_status"] = "completed_with_gaps"
     except asyncio.CancelledError:
         result["execution_status"] = "cancelled"
         raise
@@ -258,6 +378,30 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
     return result
 
 
+def _checked_snapshot(project, state, request):
+    """Called under the project lock; never reads tokens or starts any backend."""
+    if state["template"] != "vscode" or check(state)["verdict"] != "pass":
+        fail("CHECK_REQUIRED", "MCP需要通过基础检查的VS Code工程。")
+    build, blobs = verified_build(project, state)
+    validate_controls(state, request.actions)
+    validate_config(state["files"]["wokwi.toml"])
+    return build, blobs, subject(state, build, PLAN)
+
+
+def preflight(project, expected_version, actions):
+    """Offline checks only: no credential read, CLI probe, MCP connection or compilation."""
+    request = InspectSimulationInput.model_validate({"expected_version": expected_version,
+        "actions": [a.model_dump() if hasattr(a, "model_dump") else a for a in actions]})
+    with project.locked():
+        state = project._load()
+        project._check_version(state, expected_version)
+        project._check_live_files(state)
+        build, _, identity = _checked_snapshot(project, state, request)
+    return {"version": expected_version, "subject_sha256": identity,
+            "build_source_sha256": build["source_sha256"], "action_count": len(request.actions),
+            "execution_ready": True, "backend_probed": False, "execution_performed": False}
+
+
 async def inspect(project, expected_version, actions):
     request = InspectSimulationInput.model_validate({"expected_version": expected_version,
         "actions": [a.model_dump() if hasattr(a, "model_dump") else a for a in actions]})
@@ -265,12 +409,7 @@ async def inspect(project, expected_version, actions):
         state = project._load()
         project._check_version(state, expected_version)
         project._check_live_files(state)
-        if state["template"] != "vscode" or check(state)["verdict"] != "pass":
-            fail("CHECK_REQUIRED", "MCP需要通过基础检查的VS Code工程。")
-        build, blobs = verified_build(project, state)
-        validate_controls(state, request.actions)
-        validate_config(state["files"]["wokwi.toml"])
-        identity = subject(state, build, PLAN)
+        build, blobs, identity = _checked_snapshot(project, state, request)
         if not CLI.is_file():
             fail("SIMULATOR_UNAVAILABLE", "未找到Wokwi CLI。")
         token = read_token()
@@ -340,7 +479,7 @@ def read_evidence(project, expected_version, attempt, filename, offset=0, limit=
         if filename.endswith(".png"):
             return {"version": expected_version, "attempt": attempt, "filename": filename,
                     "sha256": checksum, "image_path": str(path), "image": png_info(raw),
-                    "content": "完整图片可由前端显示；当前文本工具未向模型提供视觉输入。", "next_offset": None,
+                    "content": "此读取接口只返回完整PNG的元数据；用view_simulation_image向模型提供实际像素。", "next_offset": None,
                     "full_project_acceptance": "not_evaluated"}
         text = raw.decode("utf-8")
         if offset > len(text):
@@ -349,4 +488,5 @@ def read_evidence(project, expected_version, attempt, filename, offset=0, limit=
         return {"version": expected_version, "attempt": attempt, "filename": filename,
                 "sha256": checksum, "offset": offset, "total_characters": len(text),
                 "content": text[offset:end], "next_offset": end if end < len(text) else None,
-                "full_project_acceptance": "not_evaluated"}
+                "full_project_acceptance": "not_evaluated",
+                **({"waveform": vcd_info(text)} if filename.endswith(".vcd") else {})}

@@ -1,6 +1,13 @@
 # Hardware-CLAW
 
-电脑端嵌入式开发 Agent：通过文本需求完成硬件选型、接线设计、固件生成、静态检查、编译和 Wokwi 工程导出，并生成测试计划。基于 LangChain，采用主协调 Agent 和三个固定职责的子 Agent。
+电脑端嵌入式开发 Agent。输入需求，得到版本化源码、接线、可在 VS Code 打开的 Wokwi 工程和审查结果。LangGraph 控制主流程，三个角色在各自的工具范围内使用 LangChain；模型不直接操作串口或烧录设备。
+
+| 阶段 | 做什么 | 怎样看结果 |
+|---|---|---|
+| Agent1 选型 | 检索硬件卡、仿真模型及驱动 API，核对需求和兼容性 | 选型报告及未解决问题 |
+| Agent2 生成 | 设计接线，在工程 README 写功能计划、实现固件并声明可观测事件；程序生成 GPIO 表、检查、编译、导出 | 源码、README、构建记录与版本化导出 |
+| Agent3 审查 | 静态筛查、独立拆解原始需求、设计输入和观测；程序展开时间线，独立上下文复核计划，获授权后采证 | 分开查看通过、失败、未验证、未完成及建议 |
+| 主图收尾 | 对可定位问题派修后复核，证据不足时可安排补证，次数有界 | 只有总体及功能都通过才是 `verified`；导出成功不代表验收通过 |
 
 本页用于启动、使用和定位代码。支持范围及待办见 [当前状态](docs/STATUS.md)，详细操作见 [文档导航](docs/README.md)。目前以 Windows / PowerShell 为支持环境。
 
@@ -18,8 +25,8 @@ cd Hardware-CLAW
 环境已就绪时：
 
 1. 双击 `LangChain/Start-Agent.cmd`，打开网页前端。
-2. 输入需求，例如“用 ESP32-S3 和摇杆生成串口输入监测工程，并生成测试计划”。
-3. 在同一对话中继续描述修改；`/new 需求` 新建任务，`/project 工程ID` 绑定已有工程。侧栏可切换聊天。
+2. 输入需求，例如“用 ESP32-S3 和摇杆做串口监测，输出两个轴的方向和按键状态，松手后恢复居中”。
+3. 已绑定工程的聊天只读，侧栏可切换记录。另建工程请输入 `/new 需求` 或新建聊天。`/ports` 和 `/flash-plan` 用于查看串口及烧录预览。
 4. 用完后双击 `LangChain/Stop-Agent.cmd`。关闭网页不会停止服务；改动代码或配置后需重启。
 
 命令行也使用同一主协调流程：
@@ -28,8 +35,6 @@ cd Hardware-CLAW
 cd LangChain
 .\.venv\Scripts\python.exe -X utf8 -B main.py --help
 .\.venv\Scripts\python.exe -X utf8 -B main.py --question "描述需要生成的嵌入式系统"
-.\.venv\Scripts\python.exe -X utf8 -B main.py --task 任务ID --question "继续修改此前任务"
-.\.venv\Scripts\python.exe -X utf8 -B main.py --project 工程ID --question "检查并导出已有工程"
 ```
 
 真实任务会产生 API 费用；运行结束查看调用次数、耗时、提供方 token 和工程交付状态。只运行 `--help` 不调用模型。
@@ -44,11 +49,13 @@ workspace/<project_id>/exports/v<version>/simulation/
 
 安装并授权 VS Code 的 Wokwi 扩展后，运行 `Wokwi: Start Simulator`。交付目录包含电路、配置和预编译固件，具体见 [VS Code 交付指南](docs/guides/VSCODE_DELIVERY.md)。
 
-注意：当前 Agent3 只生成测试计划，尚未自动执行计划、评估功能或完成仿真纠错。烧录接口需用户显式确认，尚未实物验证；静态检查、编译、导出成功不等于功能验收通过。
+工程审查记录在 `workspace/<project_id>/.hwclaw/reviews/<run>/`。先看 `review.md`，中断时检查 `partial-review.md` 或草稿。`simulation/` 下区分计划、复核和实际读数。复核使用同一模型的新上下文，仍会误判；不能把计划批准当作功能通过。
 
-点击聊天网页顶部“固件烧录”，即可在独立页面选择工程文件夹、串口和目标配置，编译准备、查看镜像、二次确认并执行，无需命令行。打开页面或准备预览不写入硬件，也不调用 LLM；实际烧录尚待实物验证。见 [烧录指南](docs/guides/FLASHING.md)。
+**费用与权限：** 正式网页和 CLI 默认允许 MCP 仿真及截图视觉输入，可能消耗 Wokwi 额度和模型 tokens。启动前核对本机配置，服务启动后可查看 `/hardware-claw-health`。每任务共享 1000 万 reported tokens 上限；直接构造离线策略默认不执行。见 [观测指南](docs/guides/AGENT3_SIMULATION.md) 和 [实验质量记录](docs/architecture/EXPERIMENT_QUALITY.md)。
 
-烧录页当前单独构建采购记录的 N32R16V（32MB OPI Flash / 16MB OPI PSRAM），不覆盖8MB/无PSRAM的Wokwi构建和旧导出。型号尚未实物核对，外设和可用内存仍需真机验证。
+点击聊天网页顶部“固件烧录”，选择工程文件夹、串口和目标配置，准备固件后点击“烧录到开发板”即可执行；无需重复勾选声明、弹窗或输入确认文字。打开页面或准备预览不写入硬件，也不调用 LLM。见 [烧录指南](docs/guides/FLASHING.md)。
+
+烧录页当前单独构建 N32R16V（32MB OPI Flash / 16MB OPI PSRAM 配置），不覆盖8MB/无PSRAM的Wokwi构建和旧导出。目标配置不等于自动识别板型或完成全容量内存测试；仿真与实物的屏幕尺寸、供电和接线需分别匹配。
 
 ## 3. 文件位置
 
@@ -72,8 +79,9 @@ workspace/<project_id>/exports/v<version>/simulation/
 | 要修改什么 | 优先查看 |
 |---|---|
 | 网页与启动 | `LangChain/app.py`、`Agent-Service.ps1`、`chainlit-config.toml` |
-| 主 Agent 调度、证据与修复交接 | `hardware_claw/runtime.py`、`coordinator/`、`prompts/coordinator.md` |
-| 选型 / 生成 / 验证规划 | `hardware_claw/stages/`、对应 `prompts/` 与 `skills/stages/` |
+| 主图调度、证据与修复交接 | `hardware_claw/create_runtime.py`、`hardware_claw/coordinator/create_graph.py` |
+| 串口观测表、时间线与独立复核 | `hardware_claw/projects/observability.py`、`hardware_claw/stages/` 下的 `review_graph.py`、`experiment_compiler.py` 和 `experiment_review.py` |
+| 选型 / 生成 / 工程审查 | `hardware_claw/stages/`、对应 `prompts/` 与 `skills/stages/` |
 | 硬件检索及资料读取 | `hardware_claw/catalog/`、`tools/hardware_catalog.py`、[入库指南](docs/guides/HARDWARE_ONBOARDING.md) |
 | 工程、GPIO 表、检查与交付 | `hardware_claw/projects/`、`validation/`、`adapters/compiler.py` |
 | 烧录界面、镜像与显式执行 | `hardware_claw/deployment/http.py`、`deployment/ui/`、[烧录指南](docs/guides/FLASHING.md) |

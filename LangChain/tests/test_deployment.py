@@ -74,7 +74,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
 
     def prepare(self, **kwargs):
         return service.prepare_upload(self.project, 3, port="COM7", board=images.PROFILE["board"],
-                                      hardware_reviewed=True, **kwargs)
+                                      **kwargs)
 
     def edit_plan(self, plan, mutate):
         path = Path(plan["plan_path"])
@@ -93,10 +93,18 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         plan = service.prepare_upload(self.project, 3)
         self.assertFalse(plan["ready"])
         self.assertIsNone(plan["confirmation"])
-        self.assertEqual(len(plan["blockers"]), 3)
+        self.assertEqual(len(plan["blockers"]), 2)
         self.assertEqual([i["offset"] for i in plan["images"]], [0, 0x8000, 0xE000, 0x10000])
         self.runner.assert_not_called()
         self.assertEqual(self.project.get()["version"], 3)
+
+    def test_selected_port_and_target_are_ready_without_repeated_attestations(self):
+        plan = self.prepare()
+        self.assertTrue(plan["ready"])
+        self.assertEqual(plan["schema_version"], 2)
+        self.assertEqual(plan["blockers"], [])
+        self.assertNotIn("hardware_reviewed", plan)
+        self.runner.assert_not_called()
 
     async def test_unconfirmed_preview_and_wrong_token_cannot_execute(self):
         await self.assert_blocked(service.prepare_upload(self.project, 3), "UPLOAD_CONFIRMATION_REQUIRED")
@@ -157,6 +165,7 @@ class DeploymentTests(unittest.IsolatedAsyncioTestCase):
         report = await service.execute_upload(self.project, plan["plan_id"], plan["confirmation"])
         self.assertEqual(report["status"], "uploaded")
         self.assertEqual(report["behavior"], "not_run")
+        self.assertEqual(report["authorization"], "explicit_user_execute")
         self.assertEqual(self.project.get()["version"], 3)
         args = self.runner.await_args.args[0]
         self.assertIn("--chip", args)

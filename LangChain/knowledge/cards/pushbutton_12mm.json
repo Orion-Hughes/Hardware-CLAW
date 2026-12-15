@@ -26,8 +26,10 @@
       "GPIO input"
     ],
     "constraints": [
-      "1.l/1.r 常通，2.l/2.r 常通；用两个不同触点。",
-      "参考接法是一个触点接 GPIO 并启用 INPUT_PULLUP，另一个接 GND：按下 LOW、松开 HIGH。",
+      "按数字选触点，不按左右选：1.l 与 1.r 永久导通，2.l 与 2.r 永久导通。松开时 1、2 两组断开，按下才接通。",
+      "推荐两线接法：板卡的可用数字输入 GPIO → 1.l，板卡 GND → 2.l；1.r、2.r 留空。同一组可换用 .r，两组也可整体互换。GPIO 由当前板卡资源决定；启用 INPUT_PULLUP，不另接 3V3 或 5V。",
+      "反例：GPIO → 1.r、GND → 1.l 看似左右分开，实际松开时 GPIO 已接地；把电源和地直接接到不同组则按下会短路。",
+      "核对接线时读取该 GPIO：松开 HIGH → 按住 LOW → 再松开 HIGH（各次在抖动稳定后采样）。若始终 LOW，先查信号是否与地同组；始终 HIGH，先查另一组是否确实接地。",
       "Wokwi 默认模拟触点抖动；需要一次按压产生一个事件时应去抖。"
     ],
     "pin_requirements": [
@@ -43,6 +45,10 @@
   },
   "simulation": {
     "part_type": "wokwi-pushbutton",
+    "normally_open_contact": {
+      "terminals": [["1.l", "1.r"], ["2.l", "2.r"]],
+      "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-pushbutton.md"
+    },
     "logical_signal_to_model_pin": {
       "SIGNAL": "1.l",
       "GROUND": "2.l"

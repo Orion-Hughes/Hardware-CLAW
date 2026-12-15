@@ -3,7 +3,7 @@ import getpass
 import os
 from pathlib import Path
 
-from langchain_deepseek import ChatDeepSeek
+from .adapters.deepseek_vision import VisionChatDeepSeek
 from . import limits
 
 KEY_FILE = Path(__file__).resolve().parents[1] / "DS_Api.txt"
@@ -38,7 +38,7 @@ def load_api_key(*, ask_key: bool = False) -> str:
 
 def create_model(*, ask_key: bool = False, max_tokens: int = limits.COORDINATOR_OUTPUT_TOKENS):
     """Construct the client; actual API traffic begins when the agent runs."""
-    return ChatDeepSeek(
+    return VisionChatDeepSeek(
         model=os.environ.get("DEEPSEEK_MODEL", DEFAULT_MODEL),
         api_key=load_api_key(ask_key=ask_key),
         api_base=BASE_URL,

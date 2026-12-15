@@ -60,6 +60,10 @@
       "I2C_SCL": "SCL"
     },
     "proposed_attrs": {},
+    "i2c": {
+      "default_address": 104,
+      "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-ds1307.md"
+    },
     "backend": "wokwi",
     "upstream_definition_ref": "upstream/wokwi-diagram-lint/parts/wokwi-ds1307.json",
     "simulation_test": "not_run",
@@ -140,6 +144,12 @@
       }
     ],
     "guidance": [
+      {
+        "ref": "guidance/ds1307-i2c-specification.md",
+        "purpose": "原厂规格：DS1307 I²C 速率上限及实物/仿真适用边界。",
+        "read_when": "before_implementation",
+        "load": "essential"
+      },
       {
         "ref": "guidance/usage-boundaries.md",
         "purpose": "解释资料可信范围、引脚映射和仿真/实物区别。",

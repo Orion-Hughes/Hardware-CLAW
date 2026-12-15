@@ -1,7 +1,8 @@
-"""Wokwi execution tools reserved for the verification stage.
+"""Legacy standalone Wokwi wrappers, not registered by a current stage.
 
-No current stage registers these tools. Keep this module separate from generation
-tools so a generation agent cannot spend Wokwi CI quota accidentally.
+Agent3 uses review_simulation_tools; application.py grants the official app policy.
+Do not register these legacy wrappers to bypass that gate. Keep them separate
+from generation so a generation agent cannot spend simulation quota accidentally.
 """
 import asyncio
 

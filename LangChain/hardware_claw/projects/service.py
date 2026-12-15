@@ -18,10 +18,17 @@ WORKSPACE = ROOT / "workspace"
 ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,95}\Z")
 LOCKS = {}
 LOCKS_GUARD = threading.Lock()
+LOCK_DEPTH = threading.local()
 MAX_FILE = limits.FILE_BYTES
 MAX_TOTAL = limits.PROJECT_BYTES
 ALLOWED_EXTENSIONS = {".ino", ".cpp", ".h", ".hpp", ".c", ".json", ".toml", ".ini", ".txt", ".md"}
 HOST_OWNED_VSCODE_FILES = {"diagram.json", "platformio.ini", "wokwi.toml"}
+
+
+def delivery_owned_path(name):
+    """Case-insensitive export namespace, including Windows file/folder collisions."""
+    key = name.casefold()
+    return key in {"open_in_vscode.md", "_hwclaw_manifest.json"} or key.split("/")[0] in {"firmware", "_hwclaw"}
 
 
 class ProjectError(ValueError):
@@ -55,7 +62,9 @@ def digest(content):
 
 def atomic_json(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    scratch = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    # Keep the sibling temporary name independent of the (possibly long) final
+    # evidence filename. Same-directory replace remains atomic on Windows.
+    scratch = path.parent / f".{uuid.uuid4().hex}.tmp"
     try:
         scratch.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(scratch, path)
@@ -119,6 +128,13 @@ class ProjectService:
             lock = LOCKS.setdefault(str(self.root), threading.RLock())
         with lock:
             self._guard()
+            depths = getattr(LOCK_DEPTH, "projects", {})
+            LOCK_DEPTH.projects = depths
+            key = str(self.root)
+            if depths.get(key, 0):
+                # Derived status validators share the outer cross-process lock.
+                yield
+                return
             # Cross-process lock covers CLI and web operating on the same project.
             with (self.meta / "access.lock").open("a+b") as handle:
                 handle.seek(0)
@@ -135,9 +151,11 @@ class ProjectService:
                 else:
                     import fcntl
                     fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                depths[key] = 1
                 try:
                     yield
                 finally:
+                    depths.pop(key, None)
                     if os.name == "nt":
                         handle.seek(0)
                         msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
@@ -238,20 +256,44 @@ class ProjectService:
         for connection in value["connections"]:
             a, b = connection["a"], connection["b"]
             if a not in endpoints or b not in endpoints or a == b:
-                fail("INVALID_ENDPOINT", f"连接端点不合法：{a} -> {b}。"
-                     "使用mcu或components.instance_id作为前缀、所选模型的精确引脚名作为后缀；禁止自连。"
+                hints = []
+                for invalid in dict.fromkeys(e for e in (a, b) if e not in endpoints):
+                    instance = invalid.partition(":")[0]
+                    valid_pins = sorted(e for e in endpoints if e.startswith(instance + ":"))
+                    options = "、".join(valid_pins) if valid_pins else "、".join(sorted(identities))
+                    hints.append(f"{invalid}不存在；{'可用端点' if valid_pins else '可用实例'}：{options}")
+                hint = "；".join(hints) + "。" if hints else "禁止自连。"
+                fail("INVALID_ENDPOINT", f"连接端点不合法：{a} -> {b}。{hint}"
                      "根据已读模型端点修正connections后重提完整design；此次未保存。")
             pair = tuple(sorted((a, b)))
             if pair in pairs:
                 fail("DUPLICATE_CONNECTION", f"重复连线：{a} -> {b}；反向也算同一连接。保留一条后重提完整design；此次未保存。")
             pairs.add(pair)
-        for name, pin in value["pin_defines"].items():
-            if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name) or f"mcu:{pin}" not in endpoints:
-                fail("INVALID_PIN_DEFINE", "GPIO常量名或引脚不合法。")
+        invalid_defines = [f"{name}={pin}" for name, pin in value["pin_defines"].items()
+                           if not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", name)
+                           or f"mcu:{pin}" not in endpoints]
+        if invalid_defines:
+            fail("INVALID_PIN_DEFINE", f"pin_defines 中不合法的条目：{'、'.join(invalid_defines)}。"
+                 "这里只记录大写常量名到主板GPIO编号的映射；亮度、数量等固件参数不放在这里。"
+                 "修正后重提完整design；此次未保存。")
         with self.locked():
             state = self._load()
             self._check_version(state, expected_version)
             self._check_live_files(state)
+            if state["template"] == "vscode":
+                from ..validation.power import supply_issues
+                issues = supply_issues(hardware, pairs)
+                if issues:
+                    fail(issues[0][0], "；".join(message.rstrip("。") for _, message in issues)
+                         + "。修正connections后重提完整设计；此次未保存。")
+            from ..validation.i2c import address_issues
+            issues = address_issues(hardware, pairs)
+            if issues:
+                fail(issues[0][0], "；".join(message.rstrip("。") for _, message in issues)
+                     + "。修正connections后重提完整设计；此次未保存。")
+            if state["template"] == "vscode":
+                from .scaffold import pin_design_dependencies
+                pin_design_dependencies(value, hardware)
             state["design"] = value
             state["hardware"] = hardware
             state["design_version"] += 1
@@ -283,6 +325,8 @@ class ProjectService:
                          "修改设计后先update_project_design，再scaffold_project；模型只写src/main.cpp、README.md和其他源码。")
             for name, content in files.items():
                 path = safe_path(self.files, name)
+                if state["template"] == "vscode" and delivery_owned_path(name):
+                    fail("RESERVED_FILE", "firmware、_hwclaw、交付清单和运行说明由宿主导出，模型不能写入。")
                 if path.suffix.lower() not in ALLOWED_EXTENSIONS:
                     fail("UNSUPPORTED_FILE", "仅支持源码、配置和说明文本，不能写脚本或二进制。")
                 if not isinstance(content, str) or "\x00" in content or len(content.encode("utf-8")) > MAX_FILE:
@@ -360,6 +404,14 @@ class ProjectService:
         return "not_run"
 
     def validation_status(self, state):
+        from .review_status import review_status
+        reviewed = review_status(self, state)
+        if reviewed is not None:
+            return reviewed
+        from .observation_status import observation_status
+        observed = observation_status(self, state)
+        if observed is not None:
+            return observed
         from ..adapters.simulator import current_report
         values = {"simulation": "not_run", "behavior": "not_run", "evaluation": None}
         simulation = current_report(self, state)
@@ -461,6 +513,7 @@ class ProjectService:
                 valid = archive.is_file() and hashlib.sha256(archive.read_bytes()).hexdigest() == exported["sha256"]
             return {"project_id": self.id, "version": state["version"], "delivery_status": "generated_not_simulated" if valid else "incomplete",
                     "archive": str(archive) if valid else None, "build": "not_run", "simulation": "not_run", "behavior": "not_run",
+                    **self.validation_status(state),
                     "evaluation_required": False, "simulation_execution_enabled": False, "simulation_owner": "verification"}
 
     def record_run(self, run_id, record):

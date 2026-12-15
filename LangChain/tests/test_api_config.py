@@ -36,7 +36,7 @@ class ApiConfigTests(unittest.TestCase):
                 api_config.load_api_key()
 
     def test_model_receives_configuration(self):
-        with patch.object(api_config, "load_api_key", return_value="fake-test"), patch.object(api_config, "ChatDeepSeek") as constructor:
+        with patch.object(api_config, "load_api_key", return_value="fake-test"), patch.object(api_config, "VisionChatDeepSeek") as constructor:
             api_config.create_model()
             self.assertEqual(constructor.call_args.kwargs["api_key"], "fake-test")
             self.assertEqual(constructor.call_args.kwargs["api_base"], api_config.BASE_URL)

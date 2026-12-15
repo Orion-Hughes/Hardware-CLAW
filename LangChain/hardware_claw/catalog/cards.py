@@ -23,6 +23,19 @@ class Documents(BaseModel):
     guidance: list[DocumentLink]
 
 
+class I2CAddressSelect(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    pin: str = Field(min_length=1)
+    high_address: int = Field(ge=0x08, le=0x77)
+
+
+class I2CAddress(BaseModel):
+    model_config = ConfigDict(extra='forbid', strict=True)
+    default_address: int = Field(ge=0x08, le=0x77)
+    source_ref: str = Field(min_length=1)
+    select_high: I2CAddressSelect | None = None
+
+
 class HardwareCard(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     schema_version: int
@@ -63,6 +76,35 @@ def to_profile(catalog, value):
         catalog._path(link['ref'], prefixes=('upstream/', 'guidance/', 'drivers/'))
         if link['read_when'] == 'example_needed':
             examples.append(link['ref'])
+    sim_refs = {link['ref'] for link in card['documents']['simulation']}
+    if 'normally_open_contact' in card['simulation']:
+        contact = card['simulation']['normally_open_contact']
+        groups = contact.get('terminals') if isinstance(contact, dict) else None
+        if (not isinstance(groups, list) or len(groups) != 2
+                or not all(isinstance(g, list) and g and all(isinstance(p, str) and p for p in g) for g in groups)
+                or contact.get('source_ref') not in sim_refs):
+            raise CatalogError('INVALID_CARD', '常开触点需要两组有来源的模型端子。')
+        pins = [p for g in groups for p in g]
+        model = json.loads(catalog._bytes(card['simulation']['upstream_definition_ref'], prefixes=('upstream/',)))
+        if len(set(pins)) != len(pins) or not set(pins).issubset(model['pins']):
+            raise CatalogError('INVALID_CARD', '触点组不能重叠，且端子必须存在于上游模型。')
+    names = set()
+    for control in card['observation_controls']:
+        name = control.get('name')
+        ref = control.get('source_ref')
+        if (not isinstance(name, str) or not name.strip() or name in names
+                or not isinstance(ref, str) or ref not in sim_refs):
+            raise CatalogError('INVALID_CARD', '运行时控制项必须有唯一名称并引用本卡已登记的仿真资料。')
+        names.add(name)
+    if 'i2c' in card['simulation']:
+        try:
+            i2c = I2CAddress.model_validate(card['simulation']['i2c'])
+        except ValidationError:
+            raise CatalogError('INVALID_CARD', 'I²C 地址配置格式无效。') from None
+        if (i2c.source_ref not in {x['ref'] for x in card['documents']['simulation']}
+                or (i2c.select_high and i2c.select_high.high_address == i2c.default_address)):
+            raise CatalogError('INVALID_CARD', 'I²C 地址必须引用已登记的仿真资料，并使用明确的选址方式。')
+        card['simulation']['i2c'] = i2c.model_dump(exclude_none=True)
     local_bundles = {}
     for bundle in card['programming'].get('local_driver_bundles', []):
         if not isinstance(bundle, dict) or not isinstance(bundle.get('bundle_manifest_ref'), str):

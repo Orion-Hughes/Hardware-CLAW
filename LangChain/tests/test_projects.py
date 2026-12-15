@@ -161,6 +161,19 @@ class ProjectTests(unittest.TestCase):
         with self.assertRaises(ProjectError) as caught:
             self.p.update_design(0, bad)
         self.assertEqual(caught.exception.code, "INVALID_ENDPOINT")
+        self.assertIn("mcu:999不存在；可用端点：", str(caught.exception))
+        self.assertIn("mcu:4", str(caught.exception))
+        self.assertEqual(self.p.get()["version"], 0)
+
+    def test_design_reports_invalid_pin_define_values_without_writing(self):
+        bad = copy.deepcopy(DESIGN)
+        bad["pin_defines"].update(BRIGHTNESS=128, COUNT=300)
+        with self.assertRaises(ProjectError) as caught:
+            self.p.update_design(0, bad)
+        self.assertEqual(caught.exception.code, "INVALID_PIN_DEFINE")
+        self.assertIn("BRIGHTNESS=128", str(caught.exception))
+        self.assertIn("COUNT=300", str(caught.exception))
+        self.assertEqual(self.p.get()["version"], 0)
 
     def test_missing_and_basic_pass_are_not_behavior_pass(self):
         self.assertEqual(self.p.check_files()["verdict"], "fail")
@@ -179,6 +192,52 @@ class ProjectTests(unittest.TestCase):
         self.p.write_files(2, {"diagram.json": json.dumps(diagram)})
         codes = {i["code"] for i in self.p.check_files()["issues"]}
         self.assertTrue({"POWER_SHORT", "CONNECTION_MISMATCH"} <= codes)
+
+    def test_vscode_design_rejects_wrong_supply_before_firmware(self):
+        p = ProjectService.create("supply", "supply check", "vscode", workspace=self.workspace)
+        bad = copy.deepcopy(DESIGN)
+        bad["connections"][1]["a"] = "mcu:5V"
+        bad["connections"] = [e for e in bad["connections"] if e["b"] != "dht:GND"]
+        with self.assertRaises(ProjectError) as caught:
+            p.update_design(0, bad)
+        self.assertEqual(caught.exception.code, "POWER_NOT_CONNECTED")
+        for detail in ("dht:VCC", "需要3.3V", "实际：5V", "dht:GND"):
+            self.assertIn(detail, str(caught.exception))
+        self.assertEqual(p.get()["version"], 0)
+        self.assertIsNone(p.get()["design"])
+        self.assertEqual(p.update_design(0, DESIGN)["version"], 1)
+
+    def test_vscode_resolves_catalog_dependencies_and_keeps_local_bundle_separate(self):
+        p = ProjectService.create("catalog-deps", "dependency check", "vscode", workspace=self.workspace)
+        design = copy.deepcopy(DESIGN)
+        design["components"] += [{"instance_id": "ring1", "hardware_id": "ws2812_ring_8"},
+                                 {"instance_id": "ring2", "hardware_id": "ws2812_ring_8"}]
+        for ring, gpio in (("ring1", 5), ("ring2", 6)):
+            design["connections"] += [{"a": "mcu:5V", "b": f"{ring}:VCC"},
+                                      {"a": "mcu:GND.1", "b": f"{ring}:GND"},
+                                      {"a": f"mcu:{gpio}", "b": f"{ring}:DIN"}]
+        with self.assertRaises(ProjectError) as caught:
+            p.update_design(0, design | {"dependencies": [{"name": "invented", "version": "1.0"}]})
+        self.assertEqual(caught.exception.code, "UNSUPPORTED_DEPENDENCY")
+        self.assertEqual(p.get()["version"], 0)
+        result = p.update_design(0, design)
+        self.assertEqual(len(result["design"]["dependencies"]), 1)
+        self.assertIn("NeoPixel", result["design"]["dependencies"][0]["name"])
+
+    def test_vscode_conflicting_library_pins_are_not_resolved_by_guessing(self):
+        from hardware_claw.projects.scaffold import pin_design_dependencies
+
+        design = {"dependencies": []}
+        hardware = {
+            label: {"profile": {"driver_profile": {"dependencies": [
+                {"name": "Vendor/FakeDriver", "version": version, "resolution": "registry"}
+            ]}}}
+            for label, version in (("a", "1.0"), ("b", "2.0"))
+        }
+        with self.assertRaises(ProjectError) as caught:
+            pin_design_dependencies(design, hardware)
+        self.assertEqual(caught.exception.code, "DEPENDENCY_CONFLICT")
+        self.assertEqual(design["dependencies"], [])
 
     def test_duplicate_json_rejected(self):
         self.ready()
