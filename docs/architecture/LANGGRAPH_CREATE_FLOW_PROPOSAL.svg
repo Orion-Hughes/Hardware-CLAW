@@ -66,7 +66,7 @@
   <path class="flow" d="M380 838 V863"/>
   <g transform="translate(0 867)">
     <rect x="135" width="490" height="99" rx="12" class="agent"/><line x1="625" y1="49" x2="650" y2="49" class="record"/><rect x="650" width="530" height="99" rx="7" class="handoff"/>
-    <text x="155" y="31" class="name">07　需求勘察 → 功能审查</text><text x="155" y="59" class="body">从原需求找行为；编排操作和观测，独立复核计划。</text><text x="155" y="82" class="body">获准后采证；解释外部输出，修后复查相关行为。</text>
+    <text x="155" y="31" class="name">07　需求勘察 → 功能审查</text><text x="155" y="59" class="body">从原需求找行为；结合源码编排操作，核对时间线。</text><text x="155" y="82" class="body">按授权采证；解释外部输出，修后复查相关行为。</text>
     <text x="670" y="31" class="fact">程序提供原需求、本版产物、可用通道与权限。</text><text x="670" y="59" class="fact">记录刺激、仿真时间和原始串口／引脚／波形／画面。</text><text x="670" y="82" class="fact">未触发或不可观测 → 未验证，不当作通过或固件缺陷。</text>
   </g>
   <path class="flow" d="M380 966 V993"/>

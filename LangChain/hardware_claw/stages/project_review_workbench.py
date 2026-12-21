@@ -111,7 +111,7 @@ class ProjectReviewWorkbench:
                         {"ref": "report:design", "purpose": "设计/依赖/器件属性，与源码对照时读取"},
                         {"ref": "report:checks", "purpose": "H检查的完整依据，排查具体异常时读取；readiness为同一资源别名"}],
             "review_workflow": {"first_read": ("沿用本节点已登记的B编号，不重复登记。" if self.behaviors else
-                                              "先按原需求登记独立可观察行为，取得B编号，再批读实现"),
+                                              "先批读相关应用源码，对照原需求追踪输入、状态、计时与输出，再登记必要行为。"),
                 "further_reads": "仅为具体待判断问题读对应器件/API段落；不审核整套驱动实现，不为next_read机械通读",
                 "batch_policy": {"fixed_eight_item_limit": False, "payload_max_bytes": REVIEW_BATCH_MAX_BYTES,
                     "saved_review_items_max": REVIEW_MAX_ITEMS, "saved_evidence_requests_max": REVIEW_MAX_REQUESTS,
@@ -124,7 +124,7 @@ class ProjectReviewWorkbench:
             "simulation": self.simulation.capabilities(), "source_gaps": c["source_gaps"],
             "review_history": history_overview(self.history),
             "next_action": (("依据已有B编号选择实验，按需回读依据。" if self.behaviors else
-                             "先save_review_behaviors；再按需读源码和规格，审核每个行为。") +
+                             "先read_review_resources核对实现和观测表，再按原需求用save_review_behaviors登记实验目标。") +
                             "静态错误可据源码/配置判失败，运行结论没有实际观测只能未验证。")}
 
     def inspect(self, section="overview"):
@@ -157,8 +157,8 @@ class ProjectReviewWorkbench:
                 ref = self.resources.canonical(request["ref"])
                 if ref not in basic and not (ref.startswith("file:") and ref[5:] in self.context["project_files"]):
                     raise ValueError("静态筛查只读当前工程文件、器件资料及基础检查；不能读取功能草稿或历史评价。")
-        if not self.static_screening and not self.behaviors:
-            raise ValueError("先inspect_project并用save_review_behaviors从需求登记独立行为，再读实现。")
+        elif not self.brief_delivered:
+            raise ValueError("先inspect_project读取原始需求和资源索引。")
         return self.resources.read_many(requests)
 
     def save_behaviors(self, behaviors):

@@ -6,7 +6,7 @@
 |---|---|---|
 | Agent1 选型 | 检索硬件卡、仿真模型及驱动 API，核对需求和兼容性 | 选型报告及未解决问题 |
 | Agent2 生成 | 设计接线，在工程 README 写功能计划、实现固件并声明可观测事件；程序生成 GPIO 表、检查、编译、导出 | 源码、README、构建记录与版本化导出 |
-| Agent3 审查 | 静态筛查、独立拆解原始需求、设计输入和观测；程序展开时间线，独立上下文复核计划，获授权后采证 | 分开查看通过、失败、未验证、未完成及建议 |
+| Agent3 审查 | 静态筛查、独立拆解原始需求、结合源码设计输入和观测；程序展开时间线，Agent3 核对后按授权采证 | 分开查看通过、失败、未验证、未完成及建议 |
 | 主图收尾 | 对可定位问题派修后复核，证据不足时可安排补证，次数有界 | 只有总体及功能都通过才是 `verified`；导出成功不代表验收通过 |
 
 本页用于启动、使用和定位代码。支持范围及待办见 [当前状态](docs/STATUS.md)，详细操作见 [文档导航](docs/README.md)。目前以 Windows / PowerShell 为支持环境。
@@ -49,7 +49,7 @@ workspace/<project_id>/exports/v<version>/simulation/
 
 安装并授权 VS Code 的 Wokwi 扩展后，运行 `Wokwi: Start Simulator`。交付目录包含电路、配置和预编译固件，具体见 [VS Code 交付指南](docs/guides/VSCODE_DELIVERY.md)。
 
-工程审查记录在 `workspace/<project_id>/.hwclaw/reviews/<run>/`。先看 `review.md`，中断时检查 `partial-review.md` 或草稿。`simulation/` 下区分计划、复核和实际读数。复核使用同一模型的新上下文，仍会误判；不能把计划批准当作功能通过。
+工程审查记录在 `workspace/<project_id>/.hwclaw/reviews/<run>/`。先看 `review.md`，中断时检查 `partial-review.md` 或草稿。`simulation/` 下区分实验计划和实际读数；计划通过程序检查不代表功能通过。
 
 **费用与权限：** 正式网页和 CLI 默认允许 MCP 仿真及截图视觉输入，可能消耗 Wokwi 额度和模型 tokens。启动前核对本机配置，服务启动后可查看 `/hardware-claw-health`。每任务共享 1000 万 reported tokens 上限；直接构造离线策略默认不执行。见 [观测指南](docs/guides/AGENT3_SIMULATION.md) 和 [实验质量记录](docs/architecture/EXPERIMENT_QUALITY.md)。
 
@@ -80,7 +80,7 @@ workspace/<project_id>/exports/v<version>/simulation/
 |---|---|
 | 网页与启动 | `LangChain/app.py`、`Agent-Service.ps1`、`chainlit-config.toml` |
 | 主图调度、证据与修复交接 | `hardware_claw/create_runtime.py`、`hardware_claw/coordinator/create_graph.py` |
-| 串口观测表、时间线与独立复核 | `hardware_claw/projects/observability.py`、`hardware_claw/stages/` 下的 `review_graph.py`、`experiment_compiler.py` 和 `experiment_review.py` |
+| 串口观测表、时间线与需求勘察 | `hardware_claw/projects/observability.py`、`hardware_claw/stages/` 下的 `review_graph.py`、`experiment_compiler.py` 和 `experiment_review.py` |
 | 选型 / 生成 / 工程审查 | `hardware_claw/stages/`、对应 `prompts/` 与 `skills/stages/` |
 | 硬件检索及资料读取 | `hardware_claw/catalog/`、`tools/hardware_catalog.py`、[入库指南](docs/guides/HARDWARE_ONBOARDING.md) |
 | 工程、GPIO 表、检查与交付 | `hardware_claw/projects/`、`validation/`、`adapters/compiler.py` |

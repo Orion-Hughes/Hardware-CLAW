@@ -25,14 +25,12 @@ class VisionModel(ReviewModel):
     fixture_observable: str = "visible"
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         replies = {m.name: m for m in messages if isinstance(m, ToolMessage)}
-        if "view_simulation_image" not in self._tools or "read_review_resources" not in replies or "save_review_items" in replies:
+        if ("view_simulation_image" not in self._tools or "save_review_behaviors" not in replies
+                or "save_review_items" in replies):
             return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
         if "prepare_mcp_observation" not in replies:
             name, args = "prepare_mcp_observation", {"objective": "pixel routing software fixture", "experiments": [EXPERIMENT], "actions": [
                 {"operation": "wokwi_take_screenshot", "arguments": {"partId": "mcu"}}]}
-        elif "review_experiment" not in replies:
-            name, args = "review_experiment", dict(
-                plan_id=json.loads(replies["prepare_mcp_observation"].content)["data"]["plan_id"])
         elif "run_simulation_observation" not in replies:
             name, args = "run_simulation_observation", {
                 "plan_id": json.loads(replies["prepare_mcp_observation"].content)["data"]["plan_id"]}

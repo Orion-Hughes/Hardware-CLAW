@@ -55,8 +55,6 @@ class FullMCPTests(unittest.IsolatedAsyncioTestCase):
         plan = bench.simulation.prepare_mcp("Offline full interface fixture", actions, experiments=[
             EXPERIMENT | {"read_indices": [0]}] if actions[0]["operation"] == "wokwi_take_screenshot" else [])
         sim = bench.simulation
-        from tests.test_review_simulation import approve
-        approve(sim, plan)
         with patch("hardware_claw.adapters.wokwi_mcp.run_session", side_effect=self.transport), \
              patch("hardware_claw.adapters.wokwi_mcp.read_token", return_value="OFFLINE_FIXTURE"), \
              patch("hardware_claw.adapters.wokwi_mcp.CLI", Path(__file__)):

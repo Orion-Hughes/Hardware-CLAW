@@ -23,7 +23,7 @@ def validate_bindings(items, validate):
     return results
 
 
-def compile_experiment(context, steps, checks, observations=None):
+def compile_experiment(context, steps, checks, observations=None, *, continuous=False):
     io = context["io_map"]
     events = context["capabilities"].get("observability", {}).get("events", {})
     actions, labels, inputs, reads = [], [], {}, {}
@@ -36,19 +36,23 @@ def compile_experiment(context, steps, checks, observations=None):
         ids.add(read["id"])
         during, after = read.get("during"), read.get("after")
         if bool(during) == bool(after) or (during and read.get("offset_ms", 0)):
-            raise ValueError(f"{read['id']}: choose during=timed input OR after=step with optional offset_ms")
+            raise ValueError(f"{read['id']}: choose during=timed input or delay (no offset) OR after=step with optional offset_ms")
         pending.setdefault(during or after, []).append(read)
 
-    def schedule():
-        for read in pending.pop(name, []):
+    def schedule(*, inside_delay=False):
+        reads_here = pending.pop(name, [])
+        if inside_delay:
+            pending[name] = [read for read in reads_here if not read.get("during")]
+            reads_here = [read for read in reads_here if read.get("during")]
+        for read in reads_here:
             offset = read.get("offset_ms", 0)
             target = read.get("channel")
             part = read.get("part_id")
             duration = read.get("duration_ms")
             if read.get("during"):
                 hold = item.get("duration_ms")
-                if name not in inputs or not hold:
-                    raise ValueError(f"{read['id']}: during needs a set, press or pulse with duration_ms")
+                if (name not in inputs and not inside_delay) or not hold:
+                    raise ValueError(f"{read['id']}: during needs a timed set, press, pulse or delay; otherwise use after")
                 width = duration or 0
                 if width >= hold:
                     raise ValueError(f"{read['id']}: use a shorter read than {hold}ms or explicit after for a boundary")
@@ -113,7 +117,8 @@ def compile_experiment(context, steps, checks, observations=None):
                     "pulse": {"channel", "value", "duration_ms", "restore"}, "delay": {"duration_ms"},
                     "wait_event": {"event", "timeout_ms"}, "observe": {"duration_ms"},
                     "snapshot": {"part_id"} if item.get("part_id") else {"channel"}}[op]
-        optional = {"observe": {"since", "channel"}, "set": {"duration_ms"}}.get(op, set())
+        optional = {"observe": {"since", "channel"}, "set": {"duration_ms"},
+                    "wait_event": {"since", "until_event"} if continuous else set()}.get(op, set())
         if fields - optional != required:
             raise ValueError(f"{name}: {op} expects exactly {sorted(required)}" +
                              ("; optional since and channel=serial" if op == "observe" else ""))
@@ -134,6 +139,10 @@ def compile_experiment(context, steps, checks, observations=None):
             if op != "set":
                 drive(0 if op == "press" else item["restore"])
         elif op == "delay":
+            if continuous and any(read.get("during") for read in pending.get(name, [])):
+                # An explicit host-only start anchor keeps after=delay at its original end.
+                emit("wait", milliseconds=0)
+                schedule(inside_delay=True)
             delay(item["duration_ms"])
             schedule()
         else:
@@ -149,6 +158,8 @@ def compile_experiment(context, steps, checks, observations=None):
                     if channel == "serial":
                         args["clear"] = False
                     emit(binding["operation"], **args)
+                if continuous:
+                    schedule()
                 continue
             start = item.get("since") or latest
             if start and start not in inputs:
@@ -158,6 +169,9 @@ def compile_experiment(context, steps, checks, observations=None):
                 event = events.get(item["event"])
                 if not event:
                     raise ValueError(f"{name}: use an event ID from {list(events)} or observe without a gate")
+                until = item.get("until_event")
+                if until and (until not in events or events[until]["contains"] == event["contains"]):
+                    raise ValueError(f"{name}: until_event must be a different declared exit event from {list(events)}")
                 window.update({k: event[k] for k in ("contains", "clock_prefix") if k in event})
                 emit("wait_serial", timeout_ms=item["timeout_ms"], **window)
                 schedule()
@@ -170,7 +184,7 @@ def compile_experiment(context, steps, checks, observations=None):
                 emit("sample_serial", duration_ms=item["duration_ms"], **window)
 
     if pending:
-        raise ValueError(f"observations.after must name set/press/pulse/delay/wait_event; during needs a timed input; invalid: {list(pending)}")
+        raise ValueError(f"observations.after needs an input, delay, wait_event or inline snapshot; during needs a timed input or delay; invalid: {list(pending)}")
     InspectSimulationInput(expected_version=context["project_version"], actions=actions)
     # Inside a control sequence, input timing must be explicit. Preserve sequential
     # startup reads and trailing reads (including retrospective `since` scopes).
@@ -183,7 +197,7 @@ def compile_experiment(context, steps, checks, observations=None):
             raise ValueError(f"Inline observe delays later inputs: {', '.join(blocking)}. "
                              "Move these reads to observations with after=input ID (omit since); "
                              "set the intended hold via delay, press or pulse. Use wait_event for a required gate.")
-    preview = timeline(actions, labels)["actions"] if inputs and observations else None
+    preview = timeline(actions, labels)["actions"] if not continuous and inputs and observations else None
 
     def compile_check(check):
         anchor, refs, bid = check.get("stimulus"), check["evidence"], check["behavior_id"]
@@ -208,12 +222,73 @@ def compile_experiment(context, steps, checks, observations=None):
     return actions, labels, validate_bindings(checks, compile_check)
 
 
-def timeline(actions, labels):
+def execution_spec(context, named, actions, experiments):
+    """Host-only scheduling metadata, never passed as MCP arguments."""
+    labels = named["labels"]
+    steps = {s["id"]: s for s in named["steps"]}
+    events = context["capabilities"].get("observability", {}).get("events", {})
+    drives = [i for i, a in enumerate(actions) if a["operation"] in {"wokwi_set_control", "wokwi_write_serial"}]
+    baseline = {i for ex in experiments if ex["passive"] for i in ex["read_indices"]}
+    baseline.update(i for i, label in enumerate(labels) if drives and i < drives[0]
+                    and steps.get(label, {}).get("op") == "snapshot")
+    restores, guards = {}, {}
+    for i, label in enumerate(labels):
+        step = steps.get(label, {})
+        if step.get("op") in {"press", "pulse"} and labels.index(label) == i:
+            restores[str(i)] = max(j for j in drives if labels[j] == label)
+        if step.get("until_event"):
+            if not any(j > i for j in drives):
+                raise ValueError(f"{label}: until_event protects the next input; add one or omit until_event")
+            guards[str(i)] = step["until_event"]
+    return {"version": 2, "labels": labels, "baseline": sorted(baseline) if drives else [],
+            "restores": restores, "guards": guards,
+            "events": {k: {f: v[f] for f in ("contains", "clock_prefix") if v.get(f)} for k,v in events.items()}}
+
+
+def timing_notes(view, experiments=()):
+    """Surface ambiguous scheduling choices without guessing the intended test."""
+    notes = []
+    rows = view["actions"]
+    for row in rows:
+        name = row["step"]
+        if row.get("next_input"):
+            change = row["next_input"]["step"]
+            if change == rows[row["after_index"]]["step"]:
+                when = ("从恢复时或恢复后开始" if row["next_input"]["risk"] == "starts_at_or_after_change"
+                        else "可能触及自动恢复边界")
+                notes.append(f"{name} {when}（{change}）；核对要观测的是保持期间还是恢复后。")
+            else:
+                notes.append(f"{name} 可能碰到或跨过 {change} 的输入变化；若要先读完，用串行 snapshot 或移到保持区间内。")
+        if row.get("repeated_value"):
+            notes.append(f"{name} 重发同值，不产生新边沿。")
+        if row["operation"] == "wait_serial" and "since_action" not in row["arguments"]:
+            notes.append(f"{name} 在第一次输入前等待；确认启动时无需外部刺激即可发生。")
+    for hold in view["holds"]:
+        if hold["range_ms"] is None and hold["channel"].endswith(".pressed") and hold["value"] == 1:
+            notes.append(f"{hold['step']} 将一直保持按下，set 的 duration_ms 只延时；要松开请用 press 或显式 set=0。")
+    for ex in experiments:
+        stimulus = ex.get("stimulus_index")
+        if stimulus is None:
+            continue
+        for index in ex["read_indices"]:
+            read = rows[index]
+            since = read["arguments"].get("since_action")
+            if (read["operation"] == "sample_serial" and "offset_ms" not in read
+                    and since is not None and since > stimulus):
+                start = rows[stimulus]["step"]
+                notes.append(f"{ex['behavior_id']}: {read['step']} 从 {rows[since]['step']} 开始，"
+                             f"不含 {start} 到该输入前的串口；若要覆盖全程，在此 observe 指定 since={start}。")
+    return notes
+
+
+def timeline(actions, labels, spec=None):
     """Only planned waits, not RPC overhead, wall-clock deadlines or simulator timestamps."""
     minimum = maximum = end_min = end_max = 0
     rows, holds, active = [], [], {}
     elapsed = {"delay": 0, "inline_sample": 0, "gate_max": 0}
     anchor = None
+    barrier = set((spec or {}).get("baseline", []))
+    first = True
     for i, (label, action) in enumerate(zip(labels, actions, strict=True)):
         args = action["arguments"]
         op = action["operation"]
@@ -225,7 +300,17 @@ def timeline(actions, labels):
             end_min, end_max = max(end_min, minimum+finish), max(end_max, maximum+finish)
             continue
         anchor = i
+        if first and op in {"wokwi_set_control", "wokwi_write_serial"}:
+            first = False
+            for j in barrier:
+                rows[j]["required_before_input"] = label
+                if "after_index" in rows[j]:
+                    minimum, maximum = [max(a, b) for a, b in zip((minimum, maximum), rows[j]["end_wait_ms"])]
+            elapsed["delay"] = minimum - elapsed["inline_sample"]
+            elapsed["gate_max"] = maximum - minimum
         rows.append({"step": label, "start_wait_ms": [minimum, maximum], **action})
+        if spec and str(i) in spec["guards"]:
+            rows[-1]["until_event"] = spec["guards"][str(i)]
         if op == "wokwi_set_control":
             channel = (args["partId"], args["control"])
             previous = active.get(channel)
@@ -250,7 +335,7 @@ def timeline(actions, labels):
         maximum = minimum + elapsed["gate_max"]
     # Compare relative waits, not absolute min/max from different gate outcomes.
     for i, row in enumerate(rows):
-        if "after_index" not in row:
+        if "after_index" not in row or "required_before_input" in row:
             continue
         for j in range(i + 1, len(rows)):
             if rows[j]["operation"] not in {"wokwi_set_control", "wokwi_write_serial"}:
@@ -264,7 +349,10 @@ def timeline(actions, labels):
                     "risk": ("starts_at_or_after_change" if start >= gap[1] else
                              "touches_boundary" if stop == gap[0] else "may_span_change")}
             break
-    return {"basis": "cumulative host waits only; gates conditional; RPC and simulation time excluded",
+    if spec and max(maximum, end_max) > 150000:
+        raise ValueError("Baseline barrier plus remaining schedule exceeds 150000ms; reduce offsets or waits")
+    return {**({"version": spec["version"], "serial": "shared continuous capture"} if spec else {}),
+            "basis": "cumulative host waits only; gates conditional; RPC and simulation time excluded",
             "total_wait_ms": [max(minimum, end_min), max(maximum, end_max)], "actions": rows,
             "foreground_wait_ms": [minimum, maximum], "holds": holds,
             "hold_ranges_ms": [h["range_ms"] for h in holds if h["range_ms"] is not None]}

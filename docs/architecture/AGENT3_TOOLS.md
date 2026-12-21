@@ -6,8 +6,8 @@ Agent3负责整个工程的评价，而不是只生成测试计划。范围包�
 
 ```text
 程序固定当前版本，派生基础检查和交付/构建证据
-  → 静态筛查接线、接口配置、构建与交付；独立勘察只看需求，不看实现
-  → 功能审查核实勘察建议，登记行为；如需仿真，准备计划 → 独立复核 → 批准后执行或退回重拟
+  → 静态筛查接线、接口配置、构建与交付；独立勘察只按需求原文整理参考索引
+  → 功能审查先看概览，对照原文读相关源码，登记行为；如需仿真，准备计划 → 核对时间线 → 按宿主授权执行
   → 工具保存小批审查项 / 登记补证据目标
   → 程序检查六类和原始需求覆盖，集中反馈错误
   → Agent3修正审查项并提交总体报告
@@ -34,8 +34,7 @@ Agent3负责整个工程的评价，而不是只生成测试计划。范围包�
 | `prepare_experiment` | 首选入口，分开描述前台操作和后台读数，程序展开时间线、检查行为与取证绑定 |
 | `prepare_simulation_observation` | 离线将登记通道步骤转换成MCP动作，检查当前构建绑定并返回plan_id；不接后端或读令牌 |
 | `prepare_mcp_observation` | 完整MCP批量入口，覆盖11个官方工具及枚举/资源读取；宿主绑定路径并预留启动/重启额度 |
-| `review_experiment` | 只传 `plan_id`；宿主将展开的日程与判据交给同模型的新上下文，寻找反例。决定不可改写，退回后另建计划 |
-| `run_simulation_observation` | 只执行本轮复核批准的计划，正式入口已获宿主授权；返回可引用的有界观测包与明确续读；同计划不自动重跑 |
+| `run_simulation_observation` | 只执行本轮准备且仍有效的计划，需宿主授权并满足执行前提；返回可引用的有界观测包与明确续读；同计划不自动重跑 |
 | `read_simulation_observation` | 按返回的观测ID和清单分页读原始证据，核对当前版本与哈希；不启动仿真 |
 | `view_simulation_image` | 将已登记截图的真实像素发送到模型；成功图片请求按哈希留痕，不把路径或元数据冒充视觉输入 |
 
@@ -62,7 +61,7 @@ Agent3负责整个工程的评价，而不是只生成测试计划。范围包�
 
 ### 开发入口
 
-- `stages/review_graph.py`：静态、需求勘察、功能审查三节点。`stages/experiment_compiler.py` 展开控件、等待和采样；`stages/experiment_review.py` 生成相对时间视图并隔离复核上下文。模型复核的误判见[实验质量记录](EXPERIMENT_QUALITY.md)。
+- `stages/review_graph.py`：静态、需求勘察、功能审查三节点。`stages/experiment_compiler.py` 展开控件、等待和采样；`stages/experiment_review.py` 隔离需求勘察上下文，并为具名计划计算相对时间和读数引用提示。
 - `contracts/project_review.py`：小型、严格分型的工具输入。
 - `tools/project_review_tools.py`：当前8个审查工具及错误反馈、版本/预算/重复调用保护。
 - `stages/project_review_context.py`：固定工程快照、只读检查、硬件与API资料入口；不完整工程也可审查。
@@ -77,8 +76,8 @@ Agent3负责整个工程的评价，而不是只生成测试计划。范围包�
 
 ```text
 context.json / input-checks.json       本地快照和宿主证据，不会自动全量发送
-static-handoff.json / discovery.json   静态交接与只根据需求提出的行为建议
-simulation/plan-*.json / review-*.json 计划及复核决定，不是运行证据
+static-handoff.json / discovery.json   静态交接与需求索引（reference_only，不指定实验或判据）
+simulation/plan-*.json               实验计划，不是运行证据
 review-draft.json                      审查草稿，错误不覆盖已有有效项
 resource-reads.json                    实际提供内容的哈希和行范围
 request-NNN.json / response-NNN.json    逐轮消息、Schema、返回、用量及耗时

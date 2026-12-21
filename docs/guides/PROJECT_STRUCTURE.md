@@ -56,9 +56,9 @@ workspace/
       builds/                      分开保存的编译工件
       reviews/<run>/               一次工程审查，按修订绑定
         static-handoff.json        基础筛查及实际读取范围
-        discovery.json             单看原始要求提出的风险与对照建议
+        discovery.json             原文条件、结果、边界与疑点索引（仅供查漏，无有效回复时标记原因）
         review-draft.json          行为、审查项、实验覆盖等过程数据
-        simulation/                计划、独立复核、实际尝试及证据（如有）
+        simulation/                计划、实际尝试及证据（如有）
         review.json / review.md    正式审查；中断时可能只有部分报告或草稿
       verification_plans/          旧独立规划器产物，不是当前报告入口
       uploads/                     预览、网页任务、真实执行记录

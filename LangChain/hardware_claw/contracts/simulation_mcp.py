@@ -83,7 +83,8 @@ class InspectSimulationInput(StrictModel):
             if action.offset_ms is not None:
                 background = True
                 if (anchor is None or self.actions[anchor].operation not in
-                        {"wait", "wait_serial", "wokwi_set_control", "wokwi_write_serial"} or
+                        {"wait", "wait_serial", "wokwi_set_control", "wokwi_write_serial",
+                         "wokwi_take_screenshot", "wokwi_read_pin", "wokwi_read_serial", "wokwi_get_status"} or
                         action.operation not in {"sample_serial", "wokwi_read_serial", "wokwi_read_pin",
                                                  "wokwi_take_screenshot", "wokwi_get_status"} or
                         action.operation == "wokwi_read_serial" and action.arguments.get("clear") is not False or

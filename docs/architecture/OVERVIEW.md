@@ -19,7 +19,7 @@
 3. `stages/selection.py`读取本地连接卡、驱动API和资料，保存选型报告。
 4. `stages/generation.py`读取已选硬件，设计接线；在既有README先保存简短功能/状态计划，再调用工程工具保存源码与修订，最后更新实际行为并提交候选。`generation_records.py`记录计划写入顺序、实际文件差异及逐项修改处理说明，沿用既有阶段证据接口，不把这些记录当作功能验收。
 5. `generation_finish.py`接管静态检查、编译和导出；失败时提供有界诊断反馈。不得手改输出后冒充Agent成功。
-6. `review_graph.py` 按静态筛查、需求勘察、功能审查执行。静态节点只筛查接线、接口配置和构建/交付，生成绑定本修订的 `static-handoff.json`。勘察节点只看需求和当前请求，保存 `discovery.json`。功能节点登记行为，按需读实现及 Agent2 的串口事件声明，编排刺激和观测。宿主计算日程，另一次无工具模型调用尝试找出不能区分正确与错误实现的方案。正式应用可通过 MCP 采证；离线策略默认关闭。程序核对证据、哈希和覆盖。只有总体和功能都通过才能交付 `verified`。见[工作台](AGENT3_TOOLS.md)及[评估边界](EXPERIMENT_QUALITY.md)。
+6. `review_graph.py` 按静态筛查、需求勘察、功能审查执行。静态节点只筛查接线、接口配置和构建/交付，生成绑定本修订的 `static-handoff.json`。勘察节点只看需求和当前请求，保存仅供查漏的 `discovery.json`。功能节点先对照原文读相关实现及 Agent2 的串口事件声明，再登记行为，编排刺激和观测，直接核对宿主展开的时间线和读数绑定。正式应用可通过 MCP 采证；离线策略默认关闭。程序核对证据、哈希和覆盖。只有总体和功能都通过才能交付 `verified`。见[工作台](AGENT3_TOOLS.md)及[评估边界](EXPERIMENT_QUALITY.md)。[持续观测与条件输入方案](AGENT3_CONTINUOUS_OBSERVATION_PLAN.md)尚未实施。
 7. 用户在VS Code手动仿真；实物上传在独立网页中选择工程、端口和目标，准备镜像后单击烧录，不重复勾选或弹窗，不交给模型直接执行。宿主仍校验版本、设备和镜像，限制每个计划仅执行一次。
 
 已有设计的工程由Agent2的`modify`模式接收宿主背景，保持同一工程修改，不为补交接重跑选型。Agent3提交错误报告给主Agent；主Agent明确传`review_from`派发集中修复，再对新版本独立审查。两者不直接通信；详见[修改与交接](../guides/AGENT2_MODIFICATION.md)。

@@ -69,11 +69,10 @@ class ReviewModel(BaseChatModel):
 
     def _generate(self, messages, stop=None, run_manager=None, **kwargs):
         self._calls.append(messages)
-        from hardware_claw.stages.experiment_review import DISCOVERY, CRITIC
-        if messages[0].content in (DISCOVERY, CRITIC):
+        from hardware_claw.stages.experiment_review import DISCOVERY
+        if messages[0].content == DISCOVERY:
             assert len(messages) == 2
-            content = ("Compare observable responses" if messages[0].content == DISCOVERY else
-                       "Compare fixture responses\napprove")
+            content = "" if self.mode == "empty_discovery" else "Compare observable responses"
             return ChatResult(generations=[ChatGeneration(message=AIMessage(content=content,
                     usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}))])
         def received(name):
@@ -90,10 +89,10 @@ class ReviewModel(BaseChatModel):
         elif "save_review_items" in self._tools:
             if not received("inspect_project"):
                 name, args = "inspect_project", {}
-            elif not received("save_review_behaviors"):
-                name, args = "save_review_behaviors", {"behaviors": [BEHAVIOR | {"observable": self.fixture_observable}]}
             elif not received("read_review_resources"):
                 name, args = "read_review_resources", {"requests": [{"ref": "file:src/main.cpp"}]}
+            elif not received("save_review_behaviors"):
+                name, args = "save_review_behaviors", {"behaviors": [BEHAVIOR | {"observable": self.fixture_observable}]}
             elif not received("save_review_items"):
                 items = full_items()
                 previous = received("inspect_project")[0]["data"].get("review_history", {}).get("items", [])
@@ -162,12 +161,13 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_independent_behaviors_on_one_line_do_not_cover_each_other(self):
         bench = self.bench(register=False)
-        with self.assertRaises(ValueError):
-            bench.read_many([{"ref": "file:src/main.cpp"}])
+        read = bench.read_many([{"ref": "file:src/main.cpp"}])
+        self.assertEqual(read["items"][0]["status"], "read")
+        self.assertFalse(bench.behaviors)
+        self.assertFalse(bench.check()["valid"])
         second = BEHAVIOR | {"expected": "A separate fixture output changes", "observable": "logic"}
         self.assertEqual([x["behavior_id"] for x in bench.save_behaviors([BEHAVIOR, second])["saved"]], ["B1", "B2"])
         self.assertEqual(bench.save_behaviors([second])["saved"][0]["behavior_id"], "B2")
-        bench.read_many([{"ref": "file:src/main.cpp"}])
         items = full_items()
         items[0]["behavior_ids"] = ["B2"]
         saved = bench.save_items(items)
@@ -221,6 +221,32 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(bench.check()["valid"])
         self.assertEqual(bench.check()["functional_verdict"], "unverified")
 
+    async def test_unusable_discovery_is_optional_and_not_forwarded_as_a_requirement(self):
+        model, result, detail = await self.invoke("empty_discovery")
+        self.assertEqual(result["status"], "completed", result)
+        discovery = json.loads((Path(detail["path"]) / "discovery.json").read_text("utf8"))
+        self.assertEqual(discovery["role"], "reference_only")
+        self.assertEqual(discovery["error_code"], "INCOMPLETE_REVIEW_RESPONSE")
+        packet = json.loads(model._calls[4][-1].content)
+        self.assertFalse(packet["independent_suggestions"])
+        self.assertTrue(packet["user_request"])
+        self.assertEqual(detail["metrics"]["tokens_reported"], 132)
+        self.assertEqual(len([e for e in detail["events"] if e["kind"] == "discovery_skipped"]), 1)
+
+    async def test_discovery_does_not_swallow_host_stops(self):
+        with patch("hardware_claw.stages.review_graph.isolated",
+                   side_effect=WorkflowError("STALE_REVIEW", "fixture version changed")):
+            _, result, detail = await self.invoke()
+        self.assertEqual(result["status"], "blocked")
+        self.assertEqual(detail["error_code"], "STALE_REVIEW")
+        self.assertNotIn("functional", [e.get("node") for e in detail["events"]])
+
+    def test_discovery_preserves_source_references_across_blank_lines(self):
+        from hardware_claw.stages.experiment_review import specification
+        packet = specification({"spec_lines": ["A; B", "", "C"], "request": {"user_request": "review"}})
+        self.assertEqual(packet["requirements"], [
+            {"ref": "requirement:1", "text": "A; B"}, {"ref": "requirement:3", "text": "C"}])
+
     async def test_real_graph_submits_without_extra_model_call_or_execution(self):
         model, result, detail = await self.invoke()
         self.assertEqual(result["status"], "completed", result)
@@ -231,6 +257,9 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(discovery["tools"], [])
         self.assertEqual(set(json.loads(model._calls[3][-1].content)), {"requirements", "current_request"})
         self.assertIn("Compare observable responses", model._calls[4][-1].content)
+        functional_tools = [e["name"] for e in detail["events"][detail["events"].index(functional):]
+                            if e["kind"] == "tool"]
+        self.assertEqual(functional_tools[:3], ["inspect_project", "read_review_resources", "save_review_behaviors"])
         self.assertEqual(set(static['tools']), {'inspect_project', 'read_review_resources'})
         self.assertIn('submit_project_review', functional['tools'])
         self.assertIn('save_review_behaviors', functional['tools'])

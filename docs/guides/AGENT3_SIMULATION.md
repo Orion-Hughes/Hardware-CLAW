@@ -11,8 +11,8 @@
 1. 程序固定审查工程、版本及已有构建证据。`inspect_project`返回登记的输入/输出通道、执行策略和局限，通道能力是资料声明，不是后端实测。
 2. Agent3先提出要观察的疑点。可以关联`request_additional_evidence`已返回且`method=simulation`的Q编号，也可以只说明新的观测目标。
 3. 首选 `prepare_experiment`，由 Agent3 描述具名步骤和比较方法，程序展开、绑定和检查动作。保留 `prepare_simulation_observation` 和 `prepare_mcp_observation` 兼容入口。准备阶段离线检查构建/电路绑定，保存计划，返回 `plan_id` 及 readiness，不读取令牌、探测 CLI、启动后端或补编译。
-4. 三个准备入口都要调用 `review_experiment(plan_id)`。程序计算时间与读数归属；同模型的新上下文只看需求、行为、判据和展开结果，尝试找反例。复核可误判，退回后先对照实际时间线核实理由，再另建计划或报告缺口。批准只表示允许尝试，不表示功能通过。
-5. 只有复核批准、工程和绑定行为未变、宿主开启执行且 readiness 满足，`run_simulation_observation(plan_id)` 才可能启动独立 MCP 会话。未复核、被退回或记录被改动的计划不能占用启动额度。
+4. 三个准备入口直接返回计划和 `unplanned`。功能节点核对刺激、保持时长和读数窗口，必要时重新准备计划，不另调用模型审批。
+5. 工程、计划和绑定行为未变、宿主开启执行且 readiness 和会话预算满足时，`run_simulation_observation(plan_id)` 可启动独立 MCP 会话。被改动的计划不能占用启动额度。
 6. 获授权时，宿主自动启动、执行整批动作、限时尝试停止并关闭SDK连接；保存原始证据、状态和`observation_id`。同一计划再次调用只返回已有尝试，不自动重试；超时、取消和失败同样计入已尝试次数。
 7. 执行结果的`evidence_bundle`成批提供计划中的实际读取结果，每项包含`evidence_ref`、来源哈希与已交付行范围；正文总计最多24000字符，每份沿用资源行数/字符上限，剩余内容给出明确`next_read`，可用`read_review_resources`批读。原始MCP文件仍完整保留，不逐个重读确认或管理文件。
 8. Agent3依据需求/规格与实际观测，正常保存`runtime/pass`或`runtime/fail`。程序要求引用本轮实际采集且已交付的`observation:...`资源，并绑定需求行或已读规格；提交及后续交接重新核对证据身份与哈希。缺证据的其他命题仍为`unverified`。
@@ -20,15 +20,14 @@
 
 模型不填写固件路径、项目路径、输出路径、令牌、MCP命令行、时间线绝对索引或任意执行代码。宿主负责初始启动和最终清理；完整MCP批次可以请求中途启停、恢复和重启。每次运行相互独立，不跨工具调用保留仿真状态。
 
-## 七个观测工具
+## 观测工具
 
 | 工具 | 模型输入 | 程序输出 |
 |---|---|---|
-| `prepare_experiment` | objective、具名 steps、可选 observations、checks、可选 Q 编号 | plan_id、展开时间线 timeline、各行为的刺激 stimuli 和取证绑定 bindings、readiness |
+| `prepare_experiment` | objective、具名 steps、可选 observations、checks、可选 Q 编号 | plan_id、展开时间线 timeline、提示 timing_notes、各行为的刺激 stimuli 和取证绑定 bindings、readiness |
 | `prepare_simulation_observation` | objective、可选Q编号、顺序set/write/read步骤 | plan_id、转换后动作数、读取索引、readiness、执行开关状态 |
 | `prepare_mcp_observation` | objective、可选Q编号、完整actions | 同一plan_id体系，检查实例/引脚、路径、动作数和启动/重启额度 |
-| `review_experiment` | 仅 `plan_id` | 与原计划绑定的说明、`approve` 或 `revise` 及下一步；无有效决定时不放行 |
-| `run_simulation_observation` | 已批准的 plan_id | 禁用/前提错误，或保存的观测ID、执行状态、证据清单与可引用的有界观测包；不是自动功能评分 |
+| `run_simulation_observation` | 本轮 prepare 返回的 plan_id | 禁用/前提错误，或保存的观测ID、执行状态、证据清单与可引用的有界观测包；不是自动功能评分 |
 | `read_simulation_observation` | observation_id、可选清单内文件、offset/limit | 元数据，或经过身份/哈希核对的原始内容分页 |
 | `view_simulation_image` | observation_id、已返回的screenshot文件名 | 真实PNG像素的多模态工具消息和对应evidence_ref；不运行仿真 |
 
@@ -39,15 +38,26 @@ Agent2 在工程 README 写四列 Markdown 表 `event | contains | clock_ms | me
 `prepare_experiment` 中每个步骤有唯一 `id`。按 `inspect_project.capabilities` 给出的实际通道选择操作：
 
 - 前台 `steps`：`set(channel,value)` 改变输入或写串口，可加 `duration_ms` 指定到下一步前的等待，不自动恢复。`press(channel,duration_ms)` 按下登记的二值按键并自动松开；`pulse(channel,value,duration_ms,restore)` 显式给恢复值。`delay(duration_ms)` 只等待。若保持期间还要改变其他输入，拆成两次 `set`；仅需读数时无需拆分。
-- 稳态比较：在 `observations` 中用 `during` 引用带时长的输入，程序把较短的串口窗口或单帧读数居中放入该段。例如保持 1500 ms、采样 900 ms，窗口是第 300–1200 ms。居中不代表信号已经稳定。需要精确相位时改用 `after` 和 `offset_ms`。
-- `wait_event(event,timeout_ms)` 等待本版登记的串口事件，触发后才继续；未触发则停止后续步骤并取消未完成的后台读取。连续事件按顺序消费。前台 `observe(duration_ms,since?)` 是阻塞采样，只能用于首次输入前或末次输入后；可回看指定先前输入以来的串口缓冲。无输入时从首次读取建立基线，不能保证捕获已有的启动行。
-- 后台 `observations`：为 `observe` 或 `snapshot` 指定 `after` 和可选 `offset_ms`。锚点是 `set/press/pulse` 的施加时刻，或 `delay/wait_event` 的完成时刻。输入零偏移的串口采样沿用输入前水位，其他后台采样从自己的首次读取建立基线。采样和等待事件互不消费对方的串口数据。后台空窗口不拦截下一次输入；不能把空窗口当作功能通过。
-- `snapshot(channel)` 读取登记输出，`snapshot(part_id)` 请求器件像素。器件存在不保证支持截图。只有分析仪数据脚已接线、输出清单包含 `vcd` 时才规划对应采集。
+- 稳态比较：在 `observations` 中用 `during` 引用有时长的输入或 `delay`，程序把较短的串口窗口或单帧读数居中放入该段。例如保持 1500 ms、采样 900 ms，窗口是第 300–1200 ms。居中不代表信号已经稳定；要在等待结束时读，改用 `after=等待步骤ID`。
+- `wait_event(event,timeout_ms,since?,until_event?)` 等待本版登记的串口事件。`since` 是先前输入 ID，默认最近输入；首次输入前可匹配启动缓冲。相同起点的连续等待按顺序取新事件。若下一输入必须发生在某状态内，`until_event` 填该状态的退出事件 ID。下一输入发出前再次刷新：已看到退出（包括同批到达）则记 `window_expired`。未触发、窗口已过或相关记录断档时，不发后续依赖输入，已安排的独立后台读数继续收尾。不能因此判固件失败。
+- 前台 `observe(duration_ms,since?)` 是阻塞采样，只能在首次输入前或末次输入后使用。无输入时先建立新水位；有输入时默认从最近一次具名输入前的水位回看，再采指定时长。要覆盖多次输入，在末尾指定 `since=第一项相关输入ID`。持续记录本身不会自动扩大每项证据的取样范围。
+- 后台 `observations`：为 `observe` 或 `snapshot` 指定 `after` 和可选 `offset_ms`。偏移从输入写入返回（按下而非松开），或 `delay/wait_event/前台 snapshot` 完成开始算。输入零偏移的串口窗口沿用输入前水位，其他后台采样从自己的首次读取建立基线。等待事件不消耗采样证据。首次输入前的串行 `snapshot` 及被无刺激基线判据引用的读数必须先成功；其他后台空窗口不拦截输入。
+- `snapshot(channel)` 读取登记输出，`channel=status` 只表示仿真器状态。`snapshot(part_id)` 请求器件像素。器件存在不保证支持截图。只有分析仪数据脚已接线、输出清单包含 `vcd` 时才规划对应采集。
 - 每条 `check` 用 `behavior_id` 指向已登记行为，`stimulus` 指向因果输入（仅独立输入前基线可省），`evidence` 指向读取步骤，`comparison` 说明如何区分正确与错误。程序检查引用、操作顺序和相关读数类型，不推断自然语言判据是否合理。
 
-复核 `stimuli`、`bindings` 和 `timeline`：`holds` 按通道记录输入到下一次异值的区间，同值重设不截断；`hold_ranges_ms` 由程序计算，只列已闭合区间。具名计划复核时，`relative_windows_ms` 以每个行为的刺激为零，列出相对起止区间和可回看的缓冲起点；共同的前置事件等待相互抵消。`foreground_wait_ms` 是前台等待，`total_wait_ms` 还考虑最后结束的后台读取。`next_input` 提醒窗口可能触及、跨越或晚于下一次输入，需核对证据归属。后台窗口不额外串入前台等待，但 RPC、调度延迟和仿真速度仍会影响实际取证，时间线不能证明精确时序。
+核对 `stimuli`、`bindings` 和 `timeline`：`holds` 按通道记录输入到下一次异值的区间，同值重设不截断；`hold_ranges_ms` 由程序计算，只列已闭合区间。具名计划预览中的 `relative_windows_ms` 以每个行为的刺激为零，列出相对起止区间和可回看的缓冲起点；共同的前置事件等待相互抵消。`foreground_wait_ms` 是前台等待，`total_wait_ms` 还考虑最后结束的后台读取。`next_input` 提醒窗口可能触及、跨越或晚于下一次输入，需核对证据归属。后台窗口不额外串入前台等待，但 RPC、调度延迟和仿真速度仍会影响实际取证，时间线不能证明精确时序。
 
 后台仅允许串口采样、非清空串口快照、数字引脚、状态和截图。VCD 仍串行；含后台读数的批次不得清空串口或中途启停、恢复、重启。前台等待和所有采样/事件窗口保守相加不得超过 150 秒，含偏移的最迟计划结束时间也不得超过 150 秒。底层兼容入口仍可串行采样，复核时应检查其对后续输入的延迟。
+
+### 持续时间线 v2：怎样看执行结果
+
+新 `prepare_experiment` 计划默认使用 v2。`timing_notes` 提示启动前提、恢复边界、重复设置、未松开和串口覆盖范围等风险，只供 Agent3 核对，不是错误裁决。旧计划和底层入口沿用原调度方式。
+
+一次会话只有一个串口采集器，轮询非清空累计缓冲，按增量保存完整行；起始缓冲、跨次半行、断档、超时和容量限制分别记录。`press/pulse` 恢复不等待并行截图；异常退出会尝试恢复，未确认时查看 `release_status`。这是宿主侧调度，不保证后端并发、无损或实时响应。
+
+1. 先看 `halt`、`actual_timeline.inputs` 和 `events`，按 `seq` 对照控制发出、应答、事件首末记录和次数。`host_ms` 是宿主会话时间，`firmware_ms` 来自声明的日志字段，不跨时钟相减。应答不等于固件已采到输入。
+2. 检查 `gaps`、`truncated` 和各读数窗口。要定位原始行，用 `read_simulation_observation(observation_id,filename="timeline.json",offset=...)`，起点取 `step_offsets` 或事件 `first/last.offset`，按 `next_offset` 续读。偏移是脱敏文件中的字符位置。文件未生成或被截断时不能假定记录完整。
+3. `timeline.json` 是诊断轨迹，不替代已绑定和交付的 `evidence_ref`。正式结论仍用读数、波形或已查看的图像；若错过窗口，须说明缺口。截图是离散取样，不是持续录像。
 
 ### 兼容入口
 

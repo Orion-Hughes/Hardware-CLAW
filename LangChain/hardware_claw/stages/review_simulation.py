@@ -14,7 +14,8 @@ from ..contracts.simulation_mcp import InspectSimulationInput, MCP_ACTION_LIMIT,
 from ..coordinator.store import WorkflowError
 from ..projects.service import ProjectError, atomic_json, digest
 from .verification_cases import VerificationInputError
-from .experiment_compiler import compile_experiment, timeline, validate_bindings
+from .experiment_compiler import compile_experiment, execution_spec, timeline, timing_notes, validate_bindings
+from .experiment_review import evidence_index, relative_windows
 
 
 @dataclass(frozen=True)
@@ -85,7 +86,6 @@ class ReviewSimulation:
         self.policy = policy or SimulationPolicy()
         self.executor = executor  # Optional host test double; never supplied by the model.
         self.plans, self.observations = {}, {}
-        self.reviews = {}
         self.evidence_refs = {}
         self.image_deliveries = {}
         self.sessions_used, self.active = 0, None
@@ -100,7 +100,7 @@ class ReviewSimulation:
             "serial_window_limit_ms": 90000, "combined_wait_window_limit_ms": 150000,
             "bounded_cleanup_seconds": limits.MCP_CLEANUP_SECONDS,
             "execution_ready": self.bench.context["input_checks"].get("execution_ready", False),
-            "tools": ["prepare_experiment", "review_experiment", "prepare_simulation_observation", "prepare_mcp_observation",
+            "tools": ["prepare_experiment", "prepare_simulation_observation", "prepare_mcp_observation",
                       "run_simulation_observation", "read_simulation_observation", "view_simulation_image"],
             "mcp_operations": list(OPERATIONS),
             "parts": self.part_inventory(),
@@ -127,7 +127,7 @@ class ReviewSimulation:
         atomic_json(self.folder / "state.json", {
             "policy": {"enabled": self.policy.enabled, "max_sessions": self.policy.max_sessions},
             "sessions_used": self.sessions_used, "active": self.active,
-            "plans": self.plans, "reviews": self.reviews, "observations": self.observations,
+            "plans": self.plans, "observations": self.observations,
             "image_deliveries": self.image_deliveries})
         self.bench.persist()
 
@@ -164,7 +164,7 @@ class ReviewSimulation:
         return result
 
     def prepare_experiment(self, objective, steps, checks, evidence_request_ids=None, observations=None):
-        actions, labels, experiments = compile_experiment(self.bench.context, steps, checks, observations)
+        actions, labels, experiments = compile_experiment(self.bench.context, steps, checks, observations, continuous=True)
         return self.prepare_mcp(objective, actions, evidence_request_ids, experiments,
             named={"steps": steps, "checks": checks, "labels": labels, "observations": observations or []})
 
@@ -270,7 +270,10 @@ class ReviewSimulation:
             "actions": actions, "reads": reads, "experiments": copy.deepcopy(experiments), "explicit_wait_ms": wait, "readiness": readiness,
             "session_cost": 1 + sum(a["operation"] in {"wokwi_start_simulation", "wokwi_restart_simulation"} for a in actions),
             "time_basis": "host_wall_not_exact_simulation_time", "execution_performed": False}
-        plan["timeline"] = timeline(actions, named["labels"] if named else list(range(len(actions))))
+        if named:
+            plan["execution_spec"] = execution_spec(self.bench.context, named, actions, experiments)
+        plan["timeline"] = timeline(actions, named["labels"] if named else list(range(len(actions))),
+                                    plan.get("execution_spec"))
         plan["behavior_snapshot"] = copy.deepcopy({b: self.bench.behaviors[b] for b in sorted(seen)})
         if named:
             plan["named"] = copy.deepcopy(named)
@@ -286,23 +289,25 @@ class ReviewSimulation:
             inputs_by_id = {s["id"]: {k: v for k, v in s.items() if v is not None}
                             for s in named["steps"] if s["op"] in {"set", "press", "pulse"}}
             preview = {
+                "timing_notes": timing_notes(plan["timeline"], experiments),
                 "timeline": copy.deepcopy(plan["timeline"]),
+                "relative_windows_ms": relative_windows(plan),
                 "bindings": {c["behavior_id"]: c["evidence"] for c in named["checks"]},
                 "stimuli": {c["behavior_id"]: inputs_by_id.get(c.get("stimulus")) for c in named["checks"]},
                 "review": "逐项比对实际刺激、保持时长和读数与判据。null 表示输入前基线。"
                           "press/pulse 结束即恢复，后续等待不延长刺激。有误请重新准备，旧计划不变。",
             }
+            hints = evidence_index(plan).get("mentioned_not_bound")
+            if hints:
+                preview["mentioned_not_bound"] = hints
+                preview["review"] += "比较文字提到了未绑定的读数。若判定依赖它请补入 evidence；仅辅助则无需修改。"
         return {"plan_id": ident, "action_count": len(actions), **preview, "explicit_wait_ms": wait,
+                "unplanned": self.coverage()["unplanned"],
                 "readiness": readiness, "session_cost": plan["session_cost"],
                 "execution_enabled": self.policy.enabled, "execution_performed": False,
-                "next_action": "调用 review_experiment(plan_id) 获取独立复核；revise 时按反例修改方案，另建计划。"}
-
-    def pending_review(self, plan_id):
-        self.bench.guard(writing=True)
-        plan = self._plan(plan_id)
-        if plan_id in self.reviews:
-            raise WorkflowError("PLAN_ALREADY_REVIEWED", "原复核不可修改；如需调整请重新准备计划。")
-        return plan
+                "next_action": ("核对时间线和取证范围后，可调用 run_simulation_observation(plan_id)。"
+                                if self.policy.enabled and readiness.get("execution_ready") else
+                                "只预览，未运行。检查宿主授权和 readiness，保留未验证项。")}
 
     def coverage(self):
         """Index current behavior bindings, not verdicts. Preserve parallel experiments."""
@@ -312,38 +317,10 @@ class ReviewSimulation:
             snapshot = plan["behavior_snapshot"]
             if any(self.bench.behaviors.get(b) != spec for b, spec in snapshot.items()):
                 continue
-            state = self.reviews.get(pid, {}).get("decision", "pending")
             for bid in snapshot:
-                result[bid].append({"plan_id": pid, "review": state, "observation_id": observed.get(pid)})
+                result[bid].append({"plan_id": pid, "observation_id": observed.get(pid)})
         return {"unplanned": [b for b, bindings in result.items() if not bindings],
                 "bindings": result}
-
-    def review(self, plan_id, critique):
-        # Recheck immutable inputs after the asynchronous, unprivileged model call.
-        plan = self.pending_review(plan_id)
-        decision = "revise" if critique.blockers else "approve"
-        entry = {"plan_id": plan_id, "plan_sha256": plan["sha256"], "decision": decision,
-                 "hold_ranges_ms": plan["timeline"]["hold_ranges_ms"], **critique.model_dump()}
-        atomic_json(self.folder / f"review-{plan_id}.json", entry)
-        self.reviews[plan_id] = entry
-        self.persist()
-        return {"plan_id": plan_id, "decision": decision, **critique.model_dump(), "execution_performed": False,
-                "unplanned": self.coverage()["unplanned"],
-                "execution_enabled": self.policy.enabled, "next_action": (
-                    "重新准备并复核新计划，原计划不可执行。" if decision == "revise" else
-                    "仅在宿主授权且就绪时可运行；复核不代表功能已通过。")}
-
-    def _require_approval(self, plan):
-        ident = plan["plan_id"]
-        review = self.reviews.get(ident)
-        if not review or review["decision"] != "approve":
-            raise WorkflowError("PLAN_REVIEW_REQUIRED", "请先 review_experiment；revise 后必须另建并复核计划。")
-        try:
-            if (review["plan_sha256"] != plan["sha256"] or
-                    json.loads((self.folder / f"review-{ident}.json").read_text("utf8")) != review):
-                raise ValueError()
-        except (OSError, ValueError):
-            raise WorkflowError("PLAN_REVIEW_CHANGED", "复核记录缺失或被更改，请重新准备和复核。")
 
     def _plan(self, ident):
         plan = self.plans.get(ident)
@@ -356,7 +333,7 @@ class ReviewSimulation:
         except (OSError, ValueError):
             raise WorkflowError("OBSERVATION_PLAN_CHANGED", "观测准备记录缺失或被更改，不能执行。")
         if any(self.bench.behaviors.get(b) != value for b, value in plan["behavior_snapshot"].items()):
-            raise WorkflowError("PLAN_BEHAVIOR_CHANGED", "验收行为已变更，请重新准备和复核。")
+            raise WorkflowError("PLAN_BEHAVIOR_CHANGED", "验收行为已变更，请重新准备计划。")
         return plan
 
     def _summary(self, observation):
@@ -522,7 +499,6 @@ class ReviewSimulation:
                 cost = plan.get("session_cost", 1)
                 if self.sessions_used + cost > self.policy.max_sessions:
                     raise WorkflowError("OBSERVATION_SESSION_BUDGET", "本轮宿主授权的会话次数已用完。")
-                self._require_approval(plan)
                 ident = uuid.uuid4().hex
                 observation = {"observation_id": ident, "plan_id": plan_id,
                     "plan_sha256": plan["sha256"], "project_version": plan["project_version"],
@@ -538,18 +514,25 @@ class ReviewSimulation:
                 executor = self.executor or inspect
                 # The adapter owns the session deadline. Allow time for cancellation cleanup
                 # and binding the partial manifest before the outer watchdog intervenes.
-                async with asyncio.timeout(limits.MCP_SESSION_SECONDS + limits.MCP_CLEANUP_SECONDS + 5):
-                    result = await executor(self.bench.coordinator.project, plan["project_version"], plan["actions"])
+                # One emergency restore, final UART drain, then stop. This grace
+                # cannot extend the adapter's deadline for executing plan steps.
+                cleanup = limits.MCP_CLEANUP_SECONDS
+                grace = cleanup + (cleanup + min(1, cleanup) if "execution_spec" in plan else 0)
+                async with asyncio.timeout(limits.MCP_SESSION_SECONDS + grace + 5):
+                    options = {"timeline_spec": plan["execution_spec"]} if "execution_spec" in plan else {}
+                    result = await executor(self.bench.coordinator.project, plan["project_version"], plan["actions"], **options)
                 # No full model-visible manifest; evidence is paged by registered filenames.
                 observation.update(execution_status=result["execution_status"],
                     adapter_attempt=result["attempt"], adapter_manifest=result,
                     cleanup_status=result.get("cleanup_status", "not_reported"),
+                    release_status=result.get("release_status"),
                     wall_seconds=result.get("wall_seconds"),
                     halt=result.get("halt"),
+                    actual_timeline=result.get("actual_timeline"),
                     files=list(result.get("evidence_sha256", {})),
                     execution_performed=any(r.get("operation") == "wokwi_start_simulation" and r.get("status") == "ok"
                                             for r in result.get("records", [])),
-                    records=[{k: r[k] for k in ("operation", "status", "evidence", "artifact", "scope",
+                    records=[{k: r[k] for k in ("operation", "status", "step_id", "reason", "evidence", "artifact", "scope",
                                                "limitation", "effect_verified", "text_truncated", "window_outcome",
                                                "elapsed_start_seconds", "duration_seconds", "serial_watermark", "window_summary",
                                                "after_index", "offset_ms", "due_seconds") if k in r}

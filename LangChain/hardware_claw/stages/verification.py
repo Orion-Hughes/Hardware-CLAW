@@ -152,7 +152,7 @@ class ProjectReviewTrace(VerificationTrace):
 
     async def awrap_model_call(self, request, handler):
         if self.attempts >= limits.VERIFICATION_MODEL_CALLS:
-            raise WorkflowError("REVIEW_STAGE_LIMIT", "审查及独立复核共用的模型调用额度已用尽。")
+            raise WorkflowError("REVIEW_STAGE_LIMIT", "审查节点共用的模型调用额度已用尽。")
         number = self.attempts + 1
         response = await super().awrap_model_call(request, handler)
         self.workbench.simulation.confirm_image_inputs(request.messages, number)

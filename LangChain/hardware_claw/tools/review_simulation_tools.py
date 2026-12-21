@@ -1,18 +1,15 @@
 """Review-only observation tools. Execution is locked behind a host policy."""
-import asyncio
 import json
 from langchain_core.tools import StructuredTool
 from ..contracts.review_simulation import (PrepareObservationInput, PrepareMCPObservationInput, PrepareExperimentInput,
-                                          ReviewExperimentInput, RunObservationInput, ReadObservationInput, ViewObservationImageInput)
+                                          RunObservationInput, ReadObservationInput, ViewObservationImageInput)
 from ..coordinator.store import WorkflowError
 from ..projects.service import ProjectError
-from ..stages.experiment_review import counterexample_packet
 from .verification_tools import plain
 
 
-def make_review_simulation_tools(workbench, trace, *, reviewer=None):
+def make_review_simulation_tools(workbench, trace):
     simulation = workbench.simulation
-    review_lock = asyncio.Lock()
 
     def error(exc):
         return {"execution_status": "error", "error_code": getattr(exc, "code", "INVALID_OBSERVATION_INPUT"),
@@ -32,24 +29,6 @@ def make_review_simulation_tools(workbench, trace, *, reviewer=None):
         except (WorkflowError, ProjectError, ValueError, TypeError) as exc:
             result = error(exc)
         return record("prepare_experiment", args, result)
-
-    async def review(**kwargs):
-        args = plain(kwargs)
-        try:
-            if reviewer is None:
-                raise WorkflowError("NO_PLAN_REVIEWER", "独立复核不可用，不能执行。")
-            async with review_lock:
-                with workbench.lock:
-                    packet = counterexample_packet(workbench.context, simulation.pending_review(**args))
-                critique = await reviewer(packet)
-                with workbench.lock:
-                    result = {"execution_status": "ok", "error_code": None,
-                              "data": simulation.review(**args, critique=critique)}
-        except (WorkflowError, ProjectError, ValueError, TypeError) as exc:
-            if workbench.coordinator.model_stop_reason is not None or getattr(exc, "code", "") == "REVIEW_STAGE_LIMIT":
-                raise
-            result = error(exc)
-        return record("review_experiment", args, result)
 
     def prepare(**kwargs):
         args = plain(kwargs)
@@ -116,20 +95,21 @@ def make_review_simulation_tools(workbench, trace, *, reviewer=None):
         ("prepare_experiment", PrepareExperimentInput, prepare_experiment, None,
          "Primary OFFLINE experiment planner. Each step has unique id, op and only the named arguments: "
          "set(channel,value,optional duration_ms) waits without restoring; press(channel,duration_ms) auto-releases pressed, pulse(channel,value,duration_ms,restore), "
-         "delay(duration_ms), wait_event(event,timeout_ms) using capabilities.observability.events IDs, "
+         "delay(duration_ms), wait_event(event,timeout_ms,optional since=inputID,optional until_event=exitID) "
+         "using capabilities.observability.events IDs. Serial is recorded continuously. For intervention during a state, "
+         "until_event cancels the next input if the state already ended. "
          "For stable comparisons use timed inputs and observations=[{id,op:observe,during:inputID,duration_ms}, "
-         "{id,op:snapshot,during:inputID,part_id OR channel}]. Centers each shorter read inside that input. "
+         "{id,op:snapshot,during:inputID,part_id OR channel}]. Centers each shorter read inside that input or delay ID. "
          "For explicit timing replace during with after and optional offset_ms, e.g. {id,op:snapshot,after:stepID,"
-         "offset_ms,part_id OR channel}. Offsets start at input onset or delay/gate completion; reads do not delay controls. "
+         "offset_ms,part_id OR channel}. Offsets start at input onset or delay/gate/inline snapshot completion. "
+         "Initial passive evidence must finish before first input; other scheduled reads are parallel. "
          "Never put inline observe between inputs. Only before the first or after the last input: "
          "inline observe(duration_ms,optional since=input ID) blocks and collects serial from latest input including press/release "
-         "plus this extra duration; without input samples fresh lines. snapshot(channel) reads an output once; "
+         "plus this extra duration; set since=earliest relevant input for a multi-input trace. Without input samples fresh lines. "
+         "snapshot(channel) reads an output once; status means simulator status, not firmware state or pixels. "
          "snapshot(part_id) captures PNG. Checks: behavior_id, stimulus=input step ID (omit for initial baseline), "
-         "evidence=list of read step IDs, comparison. Review expanded timeline before running. "
+         "evidence=list of read step IDs, comparison. Review timing_notes and expanded timeline before running. "
          "Missing gates or empty inline samples interrupt later steps. Host waits are not firmware time."),
-        ("review_experiment", ReviewExperimentInput, None, review,
-         "Send only plan_id for independent OFFLINE review before execution. On revise, address the counterexample "
-         "in a fresh plan or report the gap. Approval neither authorizes execution nor proves behavior."),
         ("prepare_mcp_observation", PrepareMCPObservationInput, prepare_mcp, None,
          "Advanced fallback only for operations unavailable in prepare_experiment. inspect_project.simulation.mcp_operations lists every operation. "
          "Supports status, serial read/write, digital pin read, controls, component PNG screenshot, analyzer VCD, "
@@ -140,14 +120,14 @@ def make_review_simulation_tools(workbench, trace, *, reviewer=None):
          "Optional interval_ms,clock_prefix. Bind stimulus_index to the relevant set/write; use passive only for independent baselines. "
          "Host auto-starts once; explicit start follows stop. No arbitrary paths, secrets, commands or source edits. "
          "Use current part IDs and declared pins/controls. Resume cannot create an artificial pause. "
-         "Review with review_experiment before run_simulation_observation(plan_id). Then view_simulation_image sends screenshot pixels."),
+         "Check the preview before run_simulation_observation(plan_id). Then view_simulation_image sends screenshot pixels."),
         ("prepare_simulation_observation", PrepareObservationInput, prepare, None,
          "Prepare an observation OFFLINE: objective, optional returned simulation Q IDs, and sequential "
          "set/write/read steps using inspect_project channel IDs. Host creates bounded waits and exact MCP arguments, "
          "pins plan identity to current firmware/circuit, and reports readiness. No credentials, network, compiler "
          "or simulator access. A blocked build prerequisite is not a firmware failure."),
         ("run_simulation_observation", RunObservationInput, None, run,
-         "Execute a plan approved by review_experiment ONLY if program-owned simulation policy is enabled. Disabled by default; "
+         "Execute a prepared plan ONLY if program-owned simulation policy is enabled. Disabled by default; "
          "the Agent cannot authorize it. No paths, secrets, force flags, changed actions or arbitrary code. "
          "Each authorized run starts one independent MCP session and closes it; attempts consume a bounded allowance, "
          "repeating the same plan returns the saved attempt instead of retrying. Returns a bounded evidence_bundle "

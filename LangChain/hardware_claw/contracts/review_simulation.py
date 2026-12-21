@@ -17,9 +17,10 @@ class NamedStep(StrictModel):
     restore: int | float | None = None
     duration_ms: int | None = Field(None, ge=1, le=90000)
     event: StepName | None = None
+    until_event: StepName | None = Field(None, description="wait_event only: skip the next input if this declared exit event has already followed the trigger.")
     timeout_ms: int | None = Field(None, ge=1, le=90000)
     part_id: str | None = Field(None, min_length=1, max_length=128)
-    since: StepName | None = Field(None, description="observe only: include buffered serial since this input; defaults to latest input.")
+    since: StepName | None = Field(None, description="observe or wait_event: start at this input; defaults to latest input.")
 
 
 class NamedCheck(StrictModel):
@@ -32,8 +33,8 @@ class NamedCheck(StrictModel):
 class ScheduledRead(StrictModel):
     id: StepName
     op: Literal["observe", "snapshot"]
-    during: StepName | None = Field(None, description="Center read inside a timed set, press or pulse; replaces after and offset_ms.")
-    after: StepName | None = Field(None, description="For explicit timing: input onset or delay/wait_event completion.")
+    during: StepName | None = Field(None, description="Center read inside a timed set, press, pulse or delay; replaces after and offset_ms.")
+    after: StepName | None = Field(None, description="Input onset or delay/wait_event/inline snapshot completion.")
     offset_ms: int = Field(0, ge=0, le=90000)
     duration_ms: int | None = Field(None, ge=1, le=90000, description="observe only")
     channel: str | None = Field(None, min_length=1, max_length=128)
@@ -96,10 +97,6 @@ class RunObservationInput(StrictModel):
     plan_id: str = Field(pattern=r"^[a-f0-9]{32}$",
         description="Returned by prepare_experiment or a compatible preparation tool. Host authorization is separate; "
                     "no force/enable flag, paths, token or changed steps are accepted.")
-
-
-class ReviewExperimentInput(RunObservationInput):
-    """Only the immutable plan ID. The planner cannot approve its own experiment."""
 
 
 class PrepareMCPObservationInput(ExperimentInput):

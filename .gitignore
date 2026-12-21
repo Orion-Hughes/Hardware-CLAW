@@ -36,6 +36,7 @@ workspace/.chat/
 !/docs/architecture/OVERVIEW.md
 !/docs/architecture/VERIFICATION_ROADMAP.md
 !/docs/architecture/AGENT3_TOOLS.md
+!/docs/architecture/AGENT3_CONTINUOUS_OBSERVATION_PLAN.md
 !/docs/architecture/EXPERIMENT_QUALITY.md
 !/docs/architecture/LANGGRAPH_CREATE_FLOW_PROPOSAL.svg
 !/docs/architecture/LANGGRAPH_CREATE_QUALIFICATION.md

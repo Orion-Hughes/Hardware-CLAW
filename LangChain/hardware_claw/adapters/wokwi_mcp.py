@@ -30,6 +30,7 @@ from .mcp_backend import select_backend
 from .png_evidence import decode_png, png_info
 from .vcd_evidence import vcd_info
 from .serial_window import SerialCursor, SerialScopes, observe, window_summary
+from .continuous_timeline import ContinuousTimeline
 
 TESTED_CLI_VERSION = "0.29.0"
 CALL_TIMEOUT = limits.MCP_CALL_SECONDS
@@ -117,10 +118,11 @@ def validate_config(text):
         fail("UNSUPPORTED_MCP_CONFIG", "MCP当前仅支持受控固件路径的标准配置；外部路径、自定义芯片和SD卡暂不开放。")
 
 
-async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
+async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT, timeline_spec=None):
     """Raw evidence is saved incrementally, including failures and cancellation."""
     started = time.monotonic()
     records = []
+    stream = None
     result = {"mode": PLAN["mode"], "execution_status": "running", "records": records,
               "full_project_acceptance": "not_evaluated"}
     env = compiler_env(work)
@@ -133,9 +135,11 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
     def persist(name, value):
         nonlocal used_bytes
         raw = json.dumps(value, ensure_ascii=False, indent=2).replace(token, "[REDACTED]").encode()
-        used_bytes += len(raw)
-        if used_bytes > MAX_EVIDENCE_BYTES:
+        if used_bytes + len(raw) > MAX_EVIDENCE_BYTES:
+            if name == "error.json":
+                return  # Preserve the original failure and any remaining timeline budget.
             fail("MCP_OUTPUT_LIMIT", "MCP证据超过输出预算，停止会话。")
+        used_bytes += len(raw)
         (work / name).write_bytes(raw)
 
     try:
@@ -163,6 +167,14 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                 raise ValueError("invalid_serial_response")
                             return "" if blocks[0].text == "No serial output" else blocks[0].text
 
+                        if timeline_spec:
+                            if timeline_spec["version"] != 2 or len(timeline_spec["labels"]) != len(actions):
+                                raise ValueError("invalid timeline metadata")
+                            stream = ContinuousTimeline(timeline_spec, serial_snapshot, started)
+                        restores = {int(k):v for k,v in (timeline_spec or {}).get("restores", {}).items()}
+                        required = set((timeline_spec or {}).get("baseline", []))
+                        armed = set()
+
                         async def call(operation, arguments, *, slot=None):
                             nonlocal used_bytes
                             number = len(records) if slot is None else slot
@@ -175,11 +187,33 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                 record.update(records[slot]["schedule"])
                                 records[slot] = record
                             atomic_json(work / "progress.json", result)
+                            index = number - 1
+                            planned = stream and 0 <= index < len(actions) and operation != "wokwi_stop_simulation"
+                            if planned:
+                                record["step_id"] = timeline_spec["labels"][index]
+                                if operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                    if index not in armed:
+                                        await stream.refresh()
+                                        reason = stream.before_input(index)
+                                        if reason:
+                                            stream.log("skipped", index, reason=reason)
+                                            record.update(status="skipped", reason=reason)
+                                            return record
+                                        record["serial_watermark"] = "before_stimulus"
+                                else:
+                                    stream.log("begin", index, due_seconds=record.get("due_seconds"))
                             if operation in {"wait_serial", "sample_serial"}:
-                                cursor = (SerialCursor() if slot is not None and "since_action" not in arguments
-                                          else scopes.cursor(operation, arguments))
-                                window = await observe(cursor, serial_snapshot, operation, arguments)
+                                if stream:
+                                    window = await stream.window(index, operation, arguments)
+                                else:
+                                    cursor = (SerialCursor() if slot is not None and "since_action" not in arguments
+                                              else scopes.cursor(operation, arguments))
+                                    window = await observe(cursor, serial_snapshot, operation, arguments)
                                 raw = {"structuredContent": window}
+                            elif stream and operation == "wokwi_read_serial":
+                                await stream.refresh()
+                                raw = {"isError":bool(stream.error), "content":[{"type":"text",
+                                       "text":stream.error or stream.cursor.previous}]}
                             elif operation == "wait":
                                 await asyncio.sleep(arguments["milliseconds"] / 1000)
                                 raw = {"content": [{"type": "text", "text": "Host wait completed; simulated time may differ."}]}
@@ -226,21 +260,32 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                 if operation == "wokwi_export_vcd":
                                     bound = {"outputPath": str(work / f"waveform-{number:03d}.vcd")}
                                 try:
-                                    if number - 1 in scopes.watermarks and operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                    if not stream and number - 1 in scopes.watermarks and operation in {"wokwi_set_control", "wokwi_write_serial"}:
                                         scopes.mark_input(number - 1, await serial_snapshot())
                                         record["serial_watermark"] = "before_stimulus"
+                                    if planned and operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                        if index in restores:
+                                            armed.add(restores[index])
+                                        stream.log("release_sent" if index in armed else "input_sent",
+                                                   index, arguments=arguments)
                                     response = await session.call_tool(operation, bound)
+                                    if planned and operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                        stream.log("input_reply", index, is_error=response.isError)
                                     raw = response.model_dump(mode="json", by_alias=True)
                                     if reactive and not response.isError and (operation in {
                                             "wokwi_restart_simulation", "wokwi_start_simulation"} or
                                             operation == "wokwi_read_serial" and arguments.get("clear")):
                                         scopes.latest.mark("")
                                 except McpError as exc:
+                                    if planned and operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                        stream.log("input_reply", index, is_error=True)
                                     raw = {"isError": True, "content": [{"type": "text", "text": str(exc)}]}
                             evidence_name = f"response-{number:03d}.json"
                             persist(evidence_name, raw)
                             raw = json.loads(json.dumps(raw, ensure_ascii=False).replace(token, "[REDACTED]"))
                             record.update(decode_result(raw, operation))
+                            if stream and operation == "wokwi_read_serial" and not record["text"]:
+                                record["status"] = "no_data"
                             if operation in {"wait_serial", "sample_serial"}:
                                 record["window_outcome"] = window["outcome"]
                                 record["window_summary"] = window_summary(window, arguments)
@@ -257,9 +302,9 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                     try:
                                         image_data, info = decode_png(images[0]["data"])
                                         filename = f"screenshot-{number:03d}.png"
-                                        used_bytes += len(image_data)
-                                        if used_bytes > MAX_EVIDENCE_BYTES:
+                                        if used_bytes + len(image_data) > MAX_EVIDENCE_BYTES:
                                             fail("MCP_OUTPUT_LIMIT", "PNG与原始证据合计超过会话预算。")
+                                        used_bytes += len(image_data)
                                         (work / filename).write_bytes(image_data)
                                         record.update(artifact=filename, image=info, text="完整PNG已保存；图片内容尚未经过视觉验收。")
                                     except (ValueError, KeyError) as exc:
@@ -276,10 +321,16 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                         record["waveform"] = vcd_info(vcd.read_text("utf8"))
                                     except (ValueError, UnicodeError):
                                         record.update(status="no_data", reason="VCD lacks valid declarations or samples")
+                            if planned:
+                                if record["status"] == "ok":
+                                    armed.discard(index)
+                                stream.log("end", index, status=record["status"], outcome=record.get("window_outcome"),
+                                           ref=record.get("artifact") or evidence_name)
                             atomic_json(work / "progress.json", result)
                             return record
 
                         observers = []
+                        barriers = {}
 
                         async def scheduled(action, slot, due):
                             try:
@@ -299,6 +350,9 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                 result["halt"] = {"action_index": None, "operation": first["operation"],
                                                   "reason": first["status"], "skipped_action_count": len(actions)}
                             else:
+                                if stream:
+                                    stream.log("started")
+                                    await stream.refresh()
                                 anchor = None
                                 completed_at = time.monotonic()
                                 for i, action in enumerate(actions):
@@ -312,44 +366,66 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
                                                         "schedule": {"after_index": anchor, "offset_ms": action.offset_ms,
                                                                      "due_seconds": round(due - started, 3)}})
                                         observers.append(asyncio.create_task(scheduled(action, slot, due)))
+                                        if i in required:
+                                            barriers[i] = observers[-1]
                                         continue
+                                    if barriers and action.operation in {"wokwi_set_control", "wokwi_write_serial"}:
+                                        await asyncio.gather(*barriers.values())
+                                        missing = [j for j in barriers if records[j+1]["status"] != "ok"]
+                                        barriers.clear()
+                                        if missing:
+                                            result["halt"] = {"action_index":i, "operation":action.operation,
+                                                "reason":"baseline_missing", "missing":missing,
+                                                "skipped_action_count":len(actions)-i}
+                                            stream.log("skipped", i, reason="baseline_missing", missing=missing)
+                                            break
                                     record = await call(action.operation, action.arguments)
                                     anchor, completed_at = i, time.monotonic()
                                     window = action.operation in {"wait_serial", "sample_serial"}
-                                    if (window and record["status"] != "ok") or (
+                                    if ((window or i in required or i in restores.values()) and record["status"] != "ok") or record["status"] == "skipped" or (
                                             record["status"] == "tool_error" and action.operation not in READ_OPERATIONS):
                                         # A finished but empty sample window did not supply the required data.
                                         reason = record.get("window_outcome") if record["status"] == "inconclusive" else None
                                         result["halt"] = {"action_index": i, "operation": action.operation,
-                                                          "reason": reason or record["status"],
+                                                          "reason": reason or record.get("reason") or record["status"],
                                                           "skipped_action_count": len(actions) - i - 1}
                                         break  # Never fire downstream actions after a missed prerequisite.
-                                if observers and not result.get("halt"):
+                                if observers and (stream or not result.get("halt")):
                                     await asyncio.gather(*observers)
                                 result["execution_status"] = "completed_with_gaps" if any(r["status"] != "ok" for r in records) else "completed"
                         finally:
                             for observer in observers:
                                 observer.cancel()
+                            for index in sorted(armed):
+                                action = actions[index]
+                                stream.log("emergency_release_sent", index, arguments=action.arguments)
+                                try:
+                                    reply = await asyncio.wait_for(session.call_tool(action.operation, action.arguments),
+                                                                   limits.MCP_CLEANUP_SECONDS)
+                                    status = decode_result(reply.model_dump(mode="json", by_alias=True), action.operation)["status"]
+                                except Exception:
+                                    status = "unconfirmed"
+                                result["release_status"] = status
+                                stream.log("emergency_release_reply", index, status=status)
                             if observers:
                                 await asyncio.gather(*observers, return_exceptions=True)
                                 for r in records:
                                     if r["status"] == "scheduled":
                                         r["status"] = "cancelled"
-                            # Best-effort stop on exceptions, timeout and cancellation too.
-                            # The SDK stdio contexts subsequently close the server process.
-                            # An acknowledgement is not independent proof of remote shutdown.
                             try:
-                                stopped = await asyncio.wait_for(call("wokwi_stop_simulation", {}),
-                                                                 timeout=limits.MCP_CLEANUP_SECONDS)
-                                result["cleanup_status"] = "stop_acknowledged" if stopped["status"] == "ok" else "stop_unconfirmed"
-                                if stopped["status"] != "ok" and result["execution_status"] == "completed":
-                                    result["execution_status"] = "completed_with_gaps"
-                            except asyncio.CancelledError:
+                                if stream:
+                                    await stream.close(min(1, limits.MCP_CLEANUP_SECONDS))
+                            finally:
+                                # A final UART read can itself time out or be cancelled.
                                 result["cleanup_status"] = "stop_unconfirmed"
-                                raise
-                            except Exception:
-                                result["cleanup_status"] = "stop_unconfirmed"
-                                if result["execution_status"] == "completed":
+                                try:
+                                    stopped = await asyncio.wait_for(call("wokwi_stop_simulation", {}),
+                                                                     timeout=limits.MCP_CLEANUP_SECONDS)
+                                    if stopped["status"] == "ok":
+                                        result["cleanup_status"] = "stop_acknowledged"
+                                except Exception:
+                                    pass
+                                if result["cleanup_status"] == "stop_unconfirmed" and result["execution_status"] == "completed":
                                     result["execution_status"] = "completed_with_gaps"
     except asyncio.CancelledError:
         result["execution_status"] = "cancelled"
@@ -361,6 +437,11 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT):
         result.update(execution_status="tool_error", error_code=exc.code if isinstance(exc, ProjectError) else type(exc).__name__)
         persist("error.json", {"traceback": traceback.format_exc()[-12000:]})
     finally:
+        if stream:
+            stream.log("cleanup", status=result.get("cleanup_status", "unconfirmed"), halt=result.get("halt"))
+            result["actual_timeline"] = stream.export(work, token, MAX_EVIDENCE_BYTES - used_bytes)
+            if result["actual_timeline"]["gaps"] and result["execution_status"] == "completed":
+                result["execution_status"] = "completed_with_gaps"
         for record in records:
             if record["status"] == "pending":
                 record["status"] = result["execution_status"]
@@ -402,7 +483,7 @@ def preflight(project, expected_version, actions):
             "execution_ready": True, "backend_probed": False, "execution_performed": False}
 
 
-async def inspect(project, expected_version, actions):
+async def inspect(project, expected_version, actions, *, timeline_spec=None):
     request = InspectSimulationInput.model_validate({"expected_version": expected_version,
         "actions": [a.model_dump() if hasattr(a, "model_dump") else a for a in actions]})
     with project.locked():
@@ -422,9 +503,10 @@ async def inspect(project, expected_version, actions):
             path = work / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(data)
-        atomic_json(work / "binding.json", {"project_id": project.id, "version": expected_version,
+        options = {"timeline_spec": timeline_spec} if timeline_spec else {}
+        atomic_json(work / "binding.json", {"project_id": project.id, "version": expected_version, **options,
                     "subject_sha256": identity, "actions": [a.model_dump() for a in request.actions]})
-    report = await run_session(work, request.actions, token)
+    report = await run_session(work, request.actions, token, **options)
     with project.locked():
         current = project._load()
         project._check_version(current, expected_version)
@@ -437,7 +519,7 @@ async def inspect(project, expected_version, actions):
         hashes = {}
         # Fixed host evidence filenames only; never copy project sources or credentials.
         for path in work.iterdir():
-            if path.is_file() and (path.name in {"binding.json", "inventory.json", "server.log", "result.json", "progress.json", "error.json"}
+            if path.is_file() and (path.name in {"binding.json", "inventory.json", "server.log", "result.json", "progress.json", "error.json", "timeline.json"}
                                   or path.name.startswith("response-") and path.suffix == ".json"
                                   or path.name.startswith("waveform-") and path.suffix == ".vcd"
                                   or path.name.startswith("screenshot-") and path.suffix == ".png"):

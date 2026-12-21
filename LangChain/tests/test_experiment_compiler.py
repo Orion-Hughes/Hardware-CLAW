@@ -2,7 +2,7 @@ import unittest
 
 from hardware_claw.contracts.review_simulation import PrepareExperimentInput
 from hardware_claw.contracts.simulation_mcp import InspectSimulationInput
-from hardware_claw.stages.experiment_compiler import compile_experiment, timeline
+from hardware_claw.stages.experiment_compiler import compile_experiment, execution_spec, timeline, timing_notes
 
 
 class CompilerTests(unittest.TestCase):
@@ -138,3 +138,63 @@ class CompilerTests(unittest.TestCase):
         checks[0]["stimulus"] = "tap"
         actions, labels, _ = compile_experiment(self.context, steps, checks, [baseline | {"after":"tap","offset_ms":120}])
         self.assertEqual(timeline(actions, labels)["actions"][3]["next_input"]["risk"], "starts_at_or_after_change")
+
+    def test_v2_barrier_exit_and_release_are_host_owned(self):
+        self.context["capabilities"]["observability"]["events"]["exit"] = {"contains": "[exit]"}
+        steps = [self.gate | {"until_event":"exit"}, self.press]
+        reads = [dict(id="base", after="seen", op="snapshot", part_id="screen", offset_ms=40)]
+        checks = [dict(behavior_id="B1", evidence=["base"], comparison="initial")]
+        actions, labels, ex = compile_experiment(self.context, steps, checks, reads, continuous=True)
+        spec = execution_spec(self.context, {"steps":steps,"labels":labels}, actions, ex)
+        view = timeline(actions, labels, spec)
+        self.assertEqual(spec["restores"], {"2":4})
+        self.assertEqual(spec["guards"], {"0":"exit"})
+        self.assertNotIn("until_event", actions[0]["arguments"])
+        self.assertEqual(view["actions"][1]["required_before_input"], "tap")
+        self.assertEqual(view["actions"][2]["start_wait_ms"], [40,5040])
+        self.assertEqual(view["total_wait_ms"], [160,5160])
+        for invalid in ["edge", "missing"]:
+            with self.assertRaisesRegex(ValueError, "until_event"):
+                compile_experiment(self.context, [self.gate | {"until_event":invalid}, self.press],
+                                   checks, reads, continuous=True)
+
+    def test_preview_distinguishes_open_hold_repeat_and_input_race(self):
+        key = dict(id="down", op="set", channel="key.pressed", value=1, duration_ms=100)
+        steps = [self.gate, key, key | {"id":"again"}]
+        reads = [dict(id="shot", after="down", offset_ms=120, op="snapshot", part_id="p")]
+        actions, labels, ex = compile_experiment(self.context, steps, [], reads, continuous=True)
+        spec = execution_spec(self.context, {"steps":steps, "labels":labels}, actions, ex)
+        notes = timing_notes(timeline(actions, labels, spec))
+        for expected in ("seen 在第一次输入前", "shot 可能碰到或跨过 again", "again 重发", "down 将一直保持"):
+            self.assertTrue(any(expected in note for note in notes), notes)
+        actions, labels, _ = compile_experiment(self.context, [self.press], [], continuous=True)
+        self.assertEqual(timing_notes(timeline(actions, labels)), [])
+
+    def test_preview_reports_only_the_binding_missing_early_serial(self):
+        steps = [self.press, self.press | {"id":"next"}, self.sample]
+        checks = [dict(behavior_id=bid, stimulus=step, evidence=["log"], comparison="changes")
+                  for bid, step in (("B1", "tap"), ("B2", "next"))]
+        for sample, expected in ((self.sample, 1), (self.sample | {"since":"tap"}, 0)):
+            actions, labels, ex = compile_experiment(self.context, steps[:-1]+[sample], checks, continuous=True)
+            notes = timing_notes(timeline(actions, labels), ex)
+            self.assertEqual(len(notes), expected)
+            if expected:
+                self.assertIn("B1: log 从 next", notes[0])
+                self.assertIn("since=tap", notes[0])
+
+    def test_preview_distinguishes_recovery_from_a_new_stimulus(self):
+        reads = [dict(id="read", op="snapshot", part_id="p", after="tap", offset_ms=300)]
+        actions, labels, _ = compile_experiment(self.context, [self.press], [], reads, continuous=True)
+        self.assertIn("从恢复时或恢复后开始", timing_notes(timeline(actions, labels))[0])
+
+    def test_during_delay_and_after_delay_have_distinct_anchors(self):
+        steps = [dict(id="gap", op="delay", duration_ms=12000), self.press]
+        reads = [dict(id="late", after="gap", op="snapshot", part_id="p"),
+                 dict(id="mid", during="gap", op="snapshot", part_id="p"),
+                 dict(id="log", during="gap", op="observe", duration_ms=4000)]
+        actions, labels, ex = compile_experiment(self.context, steps, [], reads, continuous=True)
+        spec = execution_spec(self.context, {"steps":steps, "labels":labels}, actions, ex)
+        view = timeline(actions, labels, spec)
+        self.assertEqual([view["actions"][labels.index(read)]["start_wait_ms"][0]
+                          for read in ("mid", "log", "late", "tap")], [6000, 4000, 12000, 12000])
+        self.assertEqual(view["total_wait_ms"], [12120, 12120])

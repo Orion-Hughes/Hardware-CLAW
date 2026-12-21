@@ -72,7 +72,7 @@ CLI（先进入 `LangChain/`）：
 ## 5. 交付和故障定位
 
 - 最终工程：`workspace/<project_id>/exports/v<version>/simulation/`。打开整个目录，按 [VS Code 指南](VSCODE_DELIVERY.md) 手动仿真；插件需要单独安装和有效授权。
-- 审查报告：`.hwclaw/reviews/<run>/review.md`；计划、复核和运行证据位于该次审查的 `simulation/`。未完成时检查草稿或部分报告。
+- 审查报告：`.hwclaw/reviews/<run>/review.md`；计划和运行证据位于该次审查的 `simulation/`。未完成时检查草稿或部分报告。
 - 任务/聊天和具体修订位置见 [目录说明](PROJECT_STRUCTURE.md)、[会话说明](CHAT_HISTORY.md)。
 - 没导出时先看阶段状态、静态检查、编译报告与原始日志。正式网页和 CLI 默认允许 Agent3 自动使用 Wokwi MCP 和截图，可能计费；授权不保证有额度或设备可观测。烧录在网页顶部独立选择工程与设备，准备后点击执行，见 [烧录指南](FLASHING.md)。
 - 外部直接改动受管 `files/` 可能触发版本冲突，不要绕过快照校验。需要手工实验时另用副本，并明确它不再是原始交付。

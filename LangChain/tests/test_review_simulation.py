@@ -27,12 +27,24 @@ from hardware_claw.stages.verification_context import project_identity
 from hardware_claw.tools.review_simulation_tools import make_review_simulation_tools
 from tests import test_vscode_delivery as fixtures
 from tests.test_project_review import BEHAVIOR, EXPERIMENT, ReviewModel, assessment, full_items
-from hardware_claw.stages.experiment_review import Critique, parse_critique, relative_windows
+from hardware_claw.stages.experiment_review import evidence_index, relative_windows
 from hardware_claw.stages.experiment_compiler import compile_experiment, timeline
 from hardware_claw.contracts.review_simulation import PrepareExperimentInput
 
 
 class ObservationCompileTests(unittest.TestCase):
+    def test_reverse_index_reports_exact_mentions_without_assigning_evidence(self):
+        checks = [dict(behavior_id="B1", evidence=["pre"], comparison="pre、pre-2 和 pre-2，extra_1；不可匹配 pre-21"),
+                  dict(behavior_id="B2", evidence=["pre", "pre-2"], comparison="pre-2,pre; extra_10")]
+        plan = dict(named=dict(checks=checks),
+            actions=[dict(arguments={"pin": "IO1"}), dict(arguments={}), dict(arguments={})],
+            reads=[dict(step_id=name, action_index=i, channel="test") for i,name in enumerate(("pre","pre-2","extra_1"))])
+        index = evidence_index(plan)
+        self.assertEqual(index["mentioned_not_bound"], {"B1": ["extra_1", "pre-2"]})
+        self.assertEqual(index["read_map"]["pre"], {"channel": "test", "for": ["B1", "B2"], "pin": "IO1"})
+        self.assertEqual(index["read_map"]["extra_1"]["for"], [])
+        self.assertEqual(checks[0]["evidence"], ["pre"])
+
     def test_centered_reads_use_each_own_hold_without_extending_or_restoring_set(self):
         args = PrepareExperimentInput.model_validate(dict(objective="compare",
             steps=[dict(id="a", op="set", channel="sensor.position", value=.3, duration_ms=1300),
@@ -157,9 +169,6 @@ class ObservationModel(ReviewModel):
             if not received("prepare_simulation_observation"):
                 name, args = "prepare_simulation_observation", {"objective": "Offline preparation fixture",
                     "steps": [{"action": "read", "channel": "serial", "wait_before_ms": 10}], "experiments": [EXPERIMENT]}
-            elif not received("review_experiment"):
-                plan = received("prepare_simulation_observation")[0]["data"]["plan_id"]
-                name, args = "review_experiment", dict(plan_id=plan)
             elif not received("run_simulation_observation"):
                 plan = received("prepare_simulation_observation")[0]["data"]["plan_id"]
                 name, args = "run_simulation_observation", {"plan_id": plan}
@@ -175,11 +184,6 @@ class ObservationModel(ReviewModel):
                 {"name": name, "args": args, "id": f"{len(messages)}-{name}"}],
                 usage_metadata={"input_tokens": 10, "output_tokens": 2, "total_tokens": 12}))])
         return super()._generate(messages, stop=stop, run_manager=run_manager, **kwargs)
-
-
-def approve(sim, plan):
-    ident = plan["plan_id"]
-    sim.review(ident, Critique(distinction="Verify fixture evidence", blockers=[]))
 
 
 class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -225,12 +229,10 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     def prepare(self, bench=None):
         sim = (bench or self.bench).simulation
-        plan = sim.prepare("Observe fixture only", [
+        return sim.prepare("Observe fixture only", [
             {"action": "read", "channel": "serial", "wait_before_ms": 100, "clear": True}])
-        approve(sim, plan)
-        return plan
 
-    async def test_review_required_immutable_and_current_before_reserving(self):
+    async def test_plan_must_be_immutable_and_current_before_reserving(self):
         bench = self.make_bench(SimulationPolicy(enabled=True, max_sessions=1))
         sim = bench.simulation
         def make():
@@ -242,31 +244,13 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 await sim.run(ident)
             self.assertEqual(caught.exception.code, code)
             self.assertEqual(sim.sessions_used, 0)
-        await blocked(pid, "PLAN_REVIEW_REQUIRED")
-        self.assertEqual(sim.coverage()["bindings"]["B1"][0]["review"], "pending")
-        for raw in ('{}', 'approve', 'text\nrevise\napprove', 'text\napprove\ntruncated',
-                    'text\nunknown', '  \napprove', 'would approve this'):
-            with self.assertRaises(WorkflowError):
-                parse_critique(raw)
-        objection = parse_critique('wrong input; no baseline\nrevise')
-        self.assertEqual(objection.blockers, ["wrong input; no baseline"])
-        self.assertEqual(parse_critique('different output\r\napprove\n').blockers, [])
-        with self.assertRaises(WorkflowError):
-            parse_critique('{"decision":"approve"}')
-        sim.review(pid, objection)
-        self.assertEqual(sim.coverage()["bindings"]["B1"][0]["review"], "revise")
-        with self.assertRaises(WorkflowError):
-            approve(sim, plan)
-        await blocked(pid, "PLAN_REVIEW_REQUIRED")
+        self.assertEqual(sim.coverage()["bindings"]["B1"], [{"plan_id": pid, "observation_id": None}])
+        (sim.folder / f"plan-{pid}.json").write_text("{}", "utf8")
+        await blocked(pid, "OBSERVATION_PLAN_CHANGED")
         second = make()
-        approve(sim, second)
-        (sim.folder / f"review-{second['plan_id']}.json").write_text("{}", "utf8")
-        await blocked(second["plan_id"], "PLAN_REVIEW_CHANGED")
-        third = make()
-        approve(sim, third)
         bench.behaviors["B1"]["expected"] = "Different behavior"
         self.assertEqual(sim.coverage()["unplanned"], ["B1"])
-        await blocked(third["plan_id"], "PLAN_BEHAVIOR_CHANGED")
+        await blocked(second["plan_id"], "PLAN_BEHAVIOR_CHANGED")
 
     async def test_evidence_limits_are_advisory_and_specific_to_current_channels(self):
         row = BEHAVIOR | {"observable": "waveform"}
@@ -290,31 +274,49 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.bench.simulation.plans)
         self.assertFalse(list(self.bench.simulation.folder.glob("plan-*.json")))
 
-    async def test_review_tool_uses_named_background_evidence(self):
+    async def test_preview_exposes_background_evidence_without_approval_tool(self):
         plan = self.tools["prepare_experiment"].invoke(dict(objective="Collect during an input",
             steps=[dict(id="send", op="set", channel="serial", value="input")],
-            observations=[dict(id="sample", op="observe", after="send", duration_ms=1000)],
-            checks=[dict(behavior_id="B1", stimulus="send", evidence=["sample"], comparison="response")]))
+            observations=[dict(id="sample", op="observe", after="send", duration_ms=1000),
+                          dict(id="extra", op="observe", after="send", offset_ms=1200, duration_ms=500)],
+            checks=[dict(behavior_id="B1", stimulus="send", evidence=["sample"], comparison="response; extra 辅助")]))
         self.assertEqual(plan["execution_status"], "ok", plan)
-        args = dict(plan_id=plan["data"]["plan_id"])
-        self.assertEqual((await self.tools["review_experiment"].ainvoke(args))["error_code"], "NO_PLAN_REVIEWER")
-        reviewer = AsyncMock(return_value=Critique(distinction="Check serial reply", blockers=[]))
-        tool = next(t for t in make_review_simulation_tools(self.bench, self.trace, reviewer=reviewer)
-                    if t.name == "review_experiment")
-        self.assertIn("INVALID_OBSERVATION_ARGUMENT", await tool.ainvoke(args | {"decision": "approve"}))
-        reviewer.assert_not_called()
-        outcome = await tool.ainvoke(args)
-        self.assertNotIn("scope", reviewer.await_args.args[0])
-        self.assertNotIn("diagnostic_objective", reviewer.await_args.args[0])
-        schedule = reviewer.await_args.args[0]["schedule"]
-        self.assertEqual(schedule["events"][0]["step"], "send")
-        self.assertEqual(schedule["events"][1]["end_ms"], [1000, 1000])
-        self.assertTrue(schedule["events"][1]["background"])
-        self.assertEqual(outcome["data"]["unplanned"], [])
+        self.assertEqual(plan["data"]["mentioned_not_bound"], {"B1":["extra"]})
+        self.assertEqual(plan["data"]["bindings"], {"B1":["sample"]})
+        self.assertNotIn("review_experiment", self.tools)
+        self.assertNotIn("review_experiment", self.bench.simulation.capabilities()["tools"])
+        self.assertEqual(plan["data"]["unplanned"], [])
+        self.assertNotIn("run_simulation_observation", plan["data"]["next_action"])
+        window, = plan["data"]["relative_windows_ms"]
+        self.assertEqual((window["read"], window["start"], window["end"]), ("sample", [0, 0], [1000, 1000]))
         self.assertIsNone(self.bench.draft()["simulation"]["experiment_coverage"]["bindings"]["B1"][0]["observation_id"])
-        self.assertEqual(outcome["data"]["decision"], "approve")
-        self.assertEqual(outcome["execution_status"], "ok", outcome)
         self.assertEqual(self.bench.simulation.sessions_used, 0)
+
+    async def test_named_plan_runs_directly_with_host_permission(self):
+        bench = self.make_bench(SimulationPolicy(enabled=True, max_sessions=1))
+        tools = {t.name: t for t in make_review_simulation_tools(bench, self.trace)}
+        plan = tools["prepare_experiment"].invoke(dict(objective="Baseline",
+            steps=[dict(id="capture", op="observe", duration_ms=200)],
+            checks=[dict(behavior_id="B1", evidence=["capture"], comparison="initial value")]))["data"]
+        self.assertIn("run_simulation_observation", plan["next_action"])
+        with patch("hardware_claw.adapters.wokwi_mcp.run_session", side_effect=self.fake_session) as transport, \
+             patch("hardware_claw.adapters.wokwi_mcp.read_token", return_value="OFFLINE_FIXTURE"), \
+             patch("hardware_claw.adapters.wokwi_mcp.CLI", Path(__file__)):
+            result = await tools["run_simulation_observation"].ainvoke({"plan_id": plan["plan_id"]})
+        self.assertEqual(result["execution_status"], "ok", result)
+        transport.assert_awaited_once()
+        self.assertEqual(transport.await_args.kwargs["timeline_spec"]["version"], 2)
+        oid = result["data"]["observation_id"]
+        page = bench.simulation.read(oid, "timeline.json", limit=6)
+        self.assertEqual(page["next_offset"], 6)
+        self.assertIsNone(page["evidence_ref"])
+        attempt = bench.simulation.observations[oid]["adapter_attempt"]
+        atomic_json(self.p.meta / "mcp" / attempt / "timeline.json", [])
+        with self.assertRaises(Exception) as caught:
+            bench.simulation.read(oid, "timeline.json")
+        self.assertEqual(caught.exception.code, "EVIDENCE_CHANGED")
+        self.assertEqual(bench.simulation.coverage()["bindings"]["B1"][0]["observation_id"],
+                         result["data"]["observation_id"])
 
     async def test_named_experiment_offline_handoff_preview_and_revision(self):
         overview = self.bench.overview()
@@ -346,7 +348,7 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         for mock in self.mocks:
             mock.assert_not_called()
 
-    async def fake_session(self, work, actions, token):
+    async def fake_session(self, work, actions, token, **options):
         # A fake transport; not device or firmware evidence.
         records = [{"operation": "wokwi_start_simulation", "status": "ok"}]
         for index, action in enumerate(actions):
@@ -356,6 +358,8 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         records.append({"operation": "wokwi_stop_simulation", "status": "ok"})
         result = {"execution_status": "completed", "records": records,
                   "full_project_acceptance": "not_evaluated"}
+        if options.get("timeline_spec"):
+            atomic_json(work / "timeline.json", [{"kind":"started"}])
         atomic_json(work / "result.json", result)
         return result
 
@@ -367,7 +371,6 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         steps = steps or [{"action": "read", "channel": "serial", "wait_before_ms": 1}]
         prepared = bench.simulation.prepare("Mechanism fixture only", steps, experiments=[
             EXPERIMENT | {"read_indices": [i for i, step in enumerate(steps) if step["action"] == "read"]}])
-        approve(bench.simulation, prepared)
         with patch("hardware_claw.adapters.wokwi_mcp.run_session", side_effect=self.fake_session), \
              patch("hardware_claw.adapters.wokwi_mcp.read_token", return_value="OFFLINE_FIXTURE"), \
              patch("hardware_claw.adapters.wokwi_mcp.CLI", Path(__file__)):
@@ -384,7 +387,6 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
             {"operation": "wokwi_take_screenshot", "arguments": {"partId": "mcu"}},
         ], experiments=[EXPERIMENT | {"read_indices": [0]},
                         EXPERIMENT | {"behavior_id": "B2", "read_indices": [1, 2]}])
-        approve(sim, plan)
 
         async def partial(work, actions, token):
             result = await self.fake_session(work, actions[:2], token)
@@ -533,7 +535,6 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         bench = self.make_bench(SimulationPolicy(enabled=True, max_sessions=1))
         prepared = bench.simulation.prepare("Test partial delivery of the last output",
             [{"action": "read", "channel": "serial"}] * 64, experiments=[EXPERIMENT | {"read_indices": [63]}])
-        approve(bench.simulation, prepared)
         with patch("hardware_claw.adapters.wokwi_mcp.run_session", side_effect=self.fake_session), \
              patch("hardware_claw.adapters.wokwi_mcp.read_token", return_value="OFFLINE_FIXTURE"), \
              patch("hardware_claw.adapters.wokwi_mcp.CLI", Path(__file__)):
@@ -703,7 +704,7 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         errors = [e for e in detail["events"] if e["kind"] == "tool"
                   and e["result"].get("error_code") == "SIMULATION_EXECUTION_DISABLED"]
         self.assertEqual(len(errors), 1)
-        self.assertEqual(detail["metrics"]["model_responses"], 4 + 9 + 2)  # discovery + independent critique
+        self.assertEqual(detail["metrics"]["model_responses"], 4 + 8 + 1)  # static + functional + discovery
         for mock in self.mocks:
             mock.assert_not_called()
         self.assertEqual(project_identity(self.p), self.before)
@@ -725,20 +726,26 @@ class MCPTransportCleanupTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         self.tmp.cleanup()
 
-    async def invoke_transport(self, failure=None, slow_stop=False, *, actions=None, reject=None, snapshots=None):
+    async def invoke_transport(self, failure=None, slow_stop=False, *, actions=None, reject=None, snapshots=None,
+                               spec=None, hook=None, timeout=5):
         operations = self.operations
         async def initialize():
             server = {"name": "fixture", "version": "fixture"}
             return SimpleNamespace(serverInfo=SimpleNamespace(version="fixture", model_dump=lambda **k: server),
                                    model_dump=lambda **k: {"serverInfo": server})
         async def list_tools():
-            names = ["wokwi_start_simulation", "wokwi_stop_simulation", "wokwi_read_serial", "wokwi_write_serial"]
+            names = ["wokwi_start_simulation", "wokwi_stop_simulation", "wokwi_read_serial", "wokwi_write_serial",
+                     "wokwi_set_control", "wokwi_take_screenshot"]
             return SimpleNamespace(tools=[SimpleNamespace(name=n) for n in names],
                                    model_dump=lambda **k: {"tools": names})
         async def list_resources():
             return SimpleNamespace(resources=[], model_dump=lambda **k: {"resources": []})
         async def call_tool(operation, args):
             operations.append(operation)
+            if hook:
+                response = await hook(operation, args)
+                if response is not None:
+                    return response
             if operation == "wokwi_read_serial" and failure is not None:
                 raise failure
             if operation == "wokwi_read_serial" and snapshots is not None:
@@ -763,13 +770,162 @@ class MCPTransportCleanupTests(unittest.IsolatedAsyncioTestCase):
              patch("hardware_claw.adapters.wokwi_mcp.ClientSession", side_effect=client), \
              patch("hardware_claw.adapters.wokwi_mcp.select_backend",
                    return_value={"command": "never-executed", "prefix": [], "version": "fixture"}), \
-             patch("hardware_claw.limits.MCP_CLEANUP_SECONDS", .01), \
+             patch("hardware_claw.limits.MCP_CLEANUP_SECONDS", .01 if slow_stop else .5), \
              patch("asyncio.create_subprocess_exec", new=AsyncMock(side_effect=AssertionError("No process"))):
             work = self.work
             if actions:
                 work = self.work / (reject or actions[0].operation)
                 work.mkdir()
-            return await run_session(work, actions or [MCPAction(operation="wokwi_read_serial")], "OFFLINE_FIXTURE")
+            return await run_session(work, actions or [MCPAction(operation="wokwi_read_serial")], "OFFLINE_FIXTURE",
+                                     timeline_spec=spec, timeout=timeout)
+
+    async def named(self, steps, checks, observations, hook, **kwargs):
+        from hardware_claw.stages.experiment_compiler import compile_experiment, execution_spec
+        context = {"project_version":1, "capabilities":{"observability":{"events":{
+            "enter":{"contains":"[in]", "clock_prefix":"t="}, "exit":{"contains":"[out]"}}}},
+            "io_map":{"inputs":{"key":{"action":"set","operation":"wokwi_set_control",
+            "range":[0,1],"arguments":{"partId":"p","control":"pressed"}}}, "outputs":{}}}
+        actions, labels, ex = compile_experiment(context, steps, checks, observations, continuous=True)
+        spec = execution_spec(context, {"steps":steps, "labels":labels}, actions, ex)
+        return await self.invoke_transport(actions=[MCPAction(**a) for a in actions], spec=spec, hook=hook, **kwargs)
+
+    async def test_v2_gate_and_background_share_history_and_skip_expired_input(self):
+        writes = []
+        async def hook(op, args):
+            if op == "wokwi_set_control":
+                writes.append(args["value"])
+            if op == "wokwi_read_serial":
+                self.assertFalse(args["clear"])
+                text = "old [in]\n" + ("t=37 [in]\n[out]\n" if writes else "")
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text=text)])
+        steps = [dict(id="first",op="set",channel="key",value=1),
+                 dict(id="mid",op="wait_event",event="enter",until_event="exit",timeout_ms=500),
+                 dict(id="next",op="set",channel="key",value=0)]
+        checks = [dict(behavior_id="B1",stimulus="first",evidence=["mid","log"],comparison="compare")]
+        result = await self.named(steps, checks, [dict(id="log",after="first",op="observe",duration_ms=80)], hook)
+        self.assertEqual(result["halt"]["reason"], "window_expired", result)
+        self.assertEqual(writes,[1])
+        self.assertEqual(result["records"][2]["window_summary"]["line_count"],2)
+        self.assertEqual(result["records"][3]["window_summary"]["matched_event_firmware_ms"],37)
+        self.assertEqual(result["actual_timeline"]["lines"],3)
+
+    async def test_v2_slow_failed_baseline_blocks_input(self):
+        async def hook(op, args):
+            if op == "wokwi_take_screenshot":
+                await asyncio.sleep(.03)
+            if op == "wokwi_read_serial":
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="")])
+        steps = [dict(id="init",op="delay",duration_ms=1),dict(id="tap",op="press",channel="key",duration_ms=20)]
+        checks = [dict(behavior_id="B1",evidence=["pic"],comparison="startup")]
+        result = await self.named(steps, checks, [dict(id="pic",op="snapshot",part_id="p",after="init")],hook)
+        self.assertEqual(result["halt"]["reason"],"baseline_missing",result)
+        self.assertNotIn("wokwi_set_control",self.operations)
+
+    async def test_v2_open_window_allows_input_and_trace_spans_both_inputs(self):
+        writes = []
+        async def hook(op, args):
+            if op == "wokwi_set_control":
+                writes.append(args["value"])
+            if op == "wokwi_read_serial":
+                text = "old\n" + ("t=12 [in]\n" if writes else "") + ("[out]\n" if len(writes) == 2 else "")
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text=text)])
+        steps = [dict(id="a", op="set", channel="key", value=1),
+                 dict(id="gate", op="wait_event", event="enter", until_event="exit", timeout_ms=500),
+                 dict(id="b", op="set", channel="key", value=0),
+                 dict(id="trace", op="observe", since="a", duration_ms=300)]
+        checks = [dict(behavior_id="B1", stimulus="a", evidence=["trace"], comparison="compare")]
+        result = await self.named(steps, checks, [], hook)
+        self.assertEqual(result["execution_status"], "completed", result)
+        self.assertEqual(writes, [1, 0])
+        self.assertEqual(result["records"][4]["window_summary"]["last_lines"], ["t=12 [in]", "[out]"])
+        actual = result["actual_timeline"]
+        self.assertLess(actual["events"]["enter"]["first"]["seq"], actual["inputs"][2]["seq"])
+        self.assertLess(actual["inputs"][2]["seq"], actual["events"]["exit"]["first"]["seq"])
+
+    async def test_v2_missed_gate_keeps_independent_read_until_its_deadline(self):
+        writes = []
+        async def hook(op, args):
+            if op == "wokwi_set_control":
+                writes.append(args["value"])
+            if op == "wokwi_read_serial":
+                text = "prior\n" + ("progress\n" if writes else "")
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text=text)])
+        steps = [dict(id="a", op="set", channel="key", value=1),
+                 dict(id="gate", op="wait_event", event="enter", timeout_ms=250),
+                 dict(id="b", op="set", channel="key", value=0)]
+        reads = [dict(id="trace", op="observe", after="a", duration_ms=500)]
+        result = await self.named(steps, [], reads, hook)
+        self.assertEqual(result["halt"]["reason"], "not_triggered", result)
+        self.assertEqual(writes, [1])
+        self.assertEqual(result["records"][2]["window_outcome"], "window_complete")
+        self.assertEqual(result["records"][2]["window_summary"]["last_lines"], ["progress"])
+
+    async def test_v2_required_image_finishes_first_other_image_does_not_delay_release(self):
+        import base64
+        from tests.test_mcp_images import sample_png
+        order = []
+        released = asyncio.Event()
+        async def hook(op, args):
+            if op == "wokwi_read_serial":
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="")])
+            if op == "wokwi_set_control":
+                order.append(args["value"])
+                if not args["value"]:
+                    released.set()
+            if op == "wokwi_take_screenshot":
+                if order:
+                    order.append("concurrent")
+                    await asyncio.wait_for(released.wait(), 1)
+                else:
+                    await asyncio.sleep(.02)
+                order.append("received")
+                png = base64.b64encode(sample_png()).decode()
+                return SimpleNamespace(isError=False, model_dump=lambda **k: {"content":[
+                    {"type":"image","mimeType":"image/png","data":png}]})
+        steps = [dict(id="init",op="delay",duration_ms=1), dict(id="tap",op="press",channel="key",duration_ms=80)]
+        checks = [dict(behavior_id="B1", evidence=["before"], comparison="startup")]
+        reads = [dict(id="before",op="snapshot",part_id="p",after="init"),
+                 dict(id="active",op="snapshot",part_id="p",after="tap")]
+        result = await self.named(steps, checks, reads, hook)
+        self.assertEqual(order, ["received",1,"concurrent",0,"received"], result)
+        self.assertEqual(result["execution_status"], "completed", result)
+        self.assertEqual([e["kind"] for e in result["actual_timeline"]["inputs"]],
+                         ["input_sent","input_reply","release_sent","input_reply"])
+
+    async def test_v2_cancelled_press_keeps_unconfirmed_release_and_stop(self):
+        pressed = asyncio.Event()
+        async def hook(op, args):
+            if op == "wokwi_read_serial":
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="")])
+            if op == "wokwi_set_control":
+                if args["value"]:
+                    pressed.set()
+                    await asyncio.Event().wait()
+                raise RuntimeError("fixture: no confirmation")
+        task = asyncio.create_task(self.named([dict(id="tap",op="press",channel="key",duration_ms=500)],
+                                              [], [], hook))
+        await asyncio.wait_for(pressed.wait(), 2)
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        result = json.loads((self.work/"wokwi_set_control"/"result.json").read_text("utf8"))
+        self.assertEqual(result["release_status"],"unconfirmed")
+        self.assertEqual(result["execution_status"],"cancelled")
+        self.assertEqual(self.operations[-1],"wokwi_stop_simulation")
+
+    async def test_v2_timeout_releases_before_cleanup(self):
+        writes = []
+        async def hook(op, args):
+            if op == "wokwi_set_control":
+                writes.append(args["value"])
+            if op == "wokwi_read_serial":
+                return SimpleNamespace(isError=False,content=[SimpleNamespace(type="text",text="")])
+        result = await self.named([dict(id="tap",op="press",channel="key",duration_ms=3000)],
+                                  [], [], hook, timeout=.2)
+        self.assertEqual(result["execution_status"],"timeout",result)
+        self.assertEqual(writes,[1,0])
+        self.assertEqual(result["release_status"],"ok")
+        self.assertEqual(self.operations[-1],"wokwi_stop_simulation")
 
     async def test_scope_does_not_insert_rpc_before_restore(self):
         actions = [MCPAction(operation="wokwi_write_serial", arguments={"text": s}) for s in ("on", "off")]

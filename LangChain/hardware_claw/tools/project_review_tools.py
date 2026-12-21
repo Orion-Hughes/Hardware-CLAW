@@ -26,7 +26,8 @@ def make_project_review_tools(workbench, trace):
          "draft returns saved assessment IDs and missing coverage. "
          "The goal is engineering review, NOT a test plan."),
         ("save_review_behaviors", BehaviorsInput, workbench.save_behaviors, True,
-         "First register independent observable behaviors and preconditions from original requirements before reading implementation. "
+         "After inspecting relevant source, register observable requirements and preconditions before preparing experiments. "
+         "Use the original requirements, not implementation choices or optional discovery hints, as the acceptance standard. "
          "If a BOM or configuration alone decides a constraint, cover its requirement line with a static assessment, not a B ID. "
          "Do not infer runtime silence from a component exclusion. Explicit time- or state-dependent inhibitions are behaviors. "
          "Returns stable B IDs. Resending an identical behavior reuses its ID; later additions never overwrite the original baseline."),

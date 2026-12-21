@@ -13,7 +13,7 @@ from ..coordinator.store import WorkflowError
 from ..projects.service import atomic_json
 from ..tools.project_review_tools import make_project_review_tools
 from ..tools.review_simulation_tools import make_review_simulation_tools
-from .experiment_review import DISCOVERY, CRITIC, isolated, specification, parse_critique
+from .experiment_review import DISCOVERY, isolated, specification
 
 STATIC_TOOLS = frozenset(('inspect_project', 'read_review_resources'))
 STATIC_PROMPT = """只做基础工程筛查。先 inspect_project 获取本版宿主检查和文件索引，再批读 GPIO 接线表、
@@ -82,14 +82,22 @@ def review_graph(model, bench, trace, request, functional_prompt):
     async def discover(_):
         bench.guard()
         trace.events.append({'kind': 'review_node_start', 'node': 'discovery', 'tools': []})
-        discovery = await isolated(model, trace, DISCOVERY, specification(bench.context))
+        # A malformed advisory answer with accounted usage is dispensable.
+        # Never soften cancellation, usage/limit errors, or stale project identity.
+        trace.business_tool_names = set()
+        reference = {'identity': bench.context['project_identity'], 'role': 'reference_only',
+                     'execution_performed': False}
+        try:
+            discovery = await isolated(model, trace, DISCOVERY, specification(bench.context))
+        except WorkflowError as exc:
+            if exc.code != 'INCOMPLETE_REVIEW_RESPONSE':
+                raise
+            discovery = ''
+            reference['error_code'] = exc.code
+            trace.events.append({'kind': 'discovery_skipped', 'error_code': exc.code})
         bench.guard()
-        atomic_json(bench.folder / 'discovery.json', {'identity': bench.context['project_identity'],
-                    'suggestions': discovery, 'execution_performed': False})
+        atomic_json(bench.folder / 'discovery.json', {**reference, 'suggestions': discovery})
         return {'discovery': discovery}
-
-    async def critique(packet):
-        return parse_critique(await isolated(model, trace, CRITIC, packet))
 
     async def functional(state):
         bench.guard()
@@ -103,10 +111,10 @@ def review_graph(model, bench, trace, request, functional_prompt):
         bench.resources.read_refs = set()
         atomic_json(bench.folder / 'resource-reads.json', {})
         tools = make_project_review_tools(bench, trace)
-        tools += make_review_simulation_tools(bench, trace, reviewer=critique)
+        tools += make_review_simulation_tools(bench, trace)
         await invoke('functional', tools, functional_prompt +
             '\n静态交接不是需求清单，也不是运行证据。资料按当前上下文去重，首次读源码无需 reread。'
-            '优先根据需求和已给的观测能力设计对照；需要确定事件或接口时只补读相关段落。',
+            'independent_suggestions 仅供查漏，缺失时直接依据原文。先读相关实现，再登记行为和设计实验。',
             {**bootstrap, 'static_handoff': state['handoff'], 'independent_suggestions': state['discovery']})
         return {}
 
