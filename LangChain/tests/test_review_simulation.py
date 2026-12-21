@@ -307,9 +307,16 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         transport.assert_awaited_once()
         self.assertEqual(transport.await_args.kwargs["timeline_spec"]["version"], 2)
         oid = result["data"]["observation_id"]
+        self.assertIn("actual_timeline", result["data"]["note"])
+        self.assertIn("step_offsets", tools["read_simulation_observation"].description)
+        self.assertIn("actual_timeline", tools["run_simulation_observation"].description)
         page = bench.simulation.read(oid, "timeline.json", limit=6)
         self.assertEqual(page["next_offset"], 6)
         self.assertIsNone(page["evidence_ref"])
+        self.assertEqual(page["scope"], "session_diagnostic_only")
+        self.assertIn("next_offset", page["instruction"])
+        self.assertNotIn("timeline.json", str(bench.simulation.experiment_refs(oid, ["B1"])))
+        self.assertIn("缺口", bench.simulation.read(oid)["note"])
         attempt = bench.simulation.observations[oid]["adapter_attempt"]
         atomic_json(self.p.meta / "mcp" / attempt / "timeline.json", [])
         with self.assertRaises(Exception) as caught:
@@ -317,6 +324,23 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(caught.exception.code, "EVIDENCE_CHANGED")
         self.assertEqual(bench.simulation.coverage()["bindings"]["B1"][0]["observation_id"],
                          result["data"]["observation_id"])
+
+    async def test_trace_preview_distinguishes_default_and_explicit_history(self):
+        tool = self.tools["prepare_experiment"]
+        self.assertIn("serial_traces", tool.description)
+        steps = [dict(id="a", op="set", channel="serial", value="first"),
+                 dict(id="b", op="set", channel="serial", value="second"),
+                 dict(id="log", op="observe", duration_ms=500)]
+        for start in ("b", "a"):
+            if start == "a":
+                steps[-1]["since"] = start
+            response = tool.invoke(dict(objective="compare trace scopes", steps=steps,
+                checks=[dict(behavior_id="B1", stimulus="a", evidence=["log"], comparison="order")]))
+            self.assertEqual(response["execution_status"], "ok", response)
+            self.assertEqual(response["data"]["serial_traces"],
+                             {"log": {"from_input": start, "extra_ms": 500}})
+            self.assertEqual(bool(response["data"]["timing_notes"]), start == "b")
+        self.assertEqual(self.bench.simulation.sessions_used, 0)
 
     async def test_named_experiment_offline_handoff_preview_and_revision(self):
         overview = self.bench.overview()
@@ -360,6 +384,8 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
                   "full_project_acceptance": "not_evaluated"}
         if options.get("timeline_spec"):
             atomic_json(work / "timeline.json", [{"kind":"started"}])
+            result["actual_timeline"] = {"version":2, "filename":"timeline.json",
+                                         "gaps":["serial_history_gap"], "truncated":False}
         atomic_json(work / "result.json", result)
         return result
 

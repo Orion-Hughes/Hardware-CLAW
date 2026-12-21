@@ -249,8 +249,15 @@ def timing_notes(view, experiments=()):
     """Surface ambiguous scheduling choices without guessing the intended test."""
     notes = []
     rows = view["actions"]
+    captures = {}
     for row in rows:
         name = row["step"]
+        if row["operation"] == "wokwi_take_screenshot" and "after_index" in row:
+            slot = (row["after_index"], row["offset_ms"], row["arguments"]["partId"])
+            previous = captures.setdefault(slot, name)
+            if previous != name:
+                notes.append(f"{previous} 与 {name} 对同一器件安排在同一时刻，不能证明随时间变化或保持。"
+                             "如需比较，使用不同 offset_ms 或不同阶段的锚点。")
         if row.get("next_input"):
             change = row["next_input"]["step"]
             if change == rows[row["after_index"]]["step"]:

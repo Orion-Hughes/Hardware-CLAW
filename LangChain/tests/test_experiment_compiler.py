@@ -170,6 +170,15 @@ class CompilerTests(unittest.TestCase):
         actions, labels, _ = compile_experiment(self.context, [self.press], [], continuous=True)
         self.assertEqual(timing_notes(timeline(actions, labels)), [])
 
+    def test_same_capture_slot_is_not_a_temporal_comparison(self):
+        first = dict(id="before", during="tap", op="snapshot", part_id="p")
+        for other, expected in ((first, True), (first | {"part_id":"q"}, False),
+                                (dict(op="snapshot", after="tap", offset_ms=80, part_id="p"), False)):
+            reads = [first, other | {"id":"later"}]
+            actions, labels, _ = compile_experiment(self.context, [self.press], [], reads, continuous=True)
+            notes = timing_notes(timeline(actions, labels))
+            self.assertEqual(any("同一时刻" in n for n in notes), expected, notes)
+
     def test_preview_reports_only_the_binding_missing_early_serial(self):
         steps = [self.press, self.press | {"id":"next"}, self.sample]
         checks = [dict(behavior_id=bid, stimulus=step, evidence=["log"], comparison="changes")
