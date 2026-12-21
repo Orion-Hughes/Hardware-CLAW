@@ -70,7 +70,10 @@ def planning_context(coordinator, request, *, enforce_size_limit=True):
             channel = instance+'.'+control['name']
             inputs[channel] = {'action':'set', 'operation':'wokwi_set_control',
                 'arguments':{'partId':instance,'control':control['name']},
-                **{k:control[k] for k in ('type','range','source_ref') if k in control}}
+                **{k:control[k] for k in ('type','range','unit','default','source_ref') if k in control}}
+            attrs = parts[instance].get('attrs', {})
+            if control['name'] in attrs:
+                inputs[channel]['diagram_initial'] = attrs[control['name']]
         for pin in (info.get('upstream_definition') or {}).get('pins',[]):
             if f'{instance}:{pin}' in connected:
                 outputs[f'{instance}:{pin}'] = {'action':'read','operation':'wokwi_read_pin',

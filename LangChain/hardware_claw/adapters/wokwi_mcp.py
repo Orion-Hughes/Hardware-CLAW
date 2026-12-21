@@ -20,7 +20,7 @@ from mcp.shared.exceptions import McpError
 
 from .compiler import compiler_env
 from .simulator import CLI, read_token, subject
-from ..contracts.simulation_mcp import InspectSimulationInput
+from ..contracts.simulation_mcp import CI_QUOTA_EXHAUSTED, InspectSimulationInput
 from ..projects.service import ROOT, ProjectError, atomic_json, fail, safe_path
 from ..projects.vscode_delivery import verified_build
 from ..validation.files import check
@@ -40,6 +40,14 @@ PLAN = {"mode": "official_mcp_v1", "scope": "interactive observations; no functi
 READ_OPERATIONS = {"wokwi_read_serial", "wokwi_read_pin", "wokwi_get_status",
                    "wokwi_take_screenshot", "wokwi_export_vcd", "read_resource",
                    "list_tools", "list_resources"}
+
+
+def ci_quota_failure(records, stderr):
+    """Require a failed launch and the CLI's own diagnostic, never firmware output."""
+    return any(r.get("operation") in {"wokwi_start_simulation", "wokwi_restart_simulation"}
+               and r.get("status") == "tool_error" for r in records) and bool(re.search(
+        r"^Error: API Error: You have used up your [^\r\n]{1,80} monthly CI minute quota\.",
+        stderr, re.MULTILINE | re.IGNORECASE))
 
 
 def decode_result(raw, operation):
@@ -381,10 +389,14 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT, timeline
                                             break
                                     record = await call(action.operation, action.arguments)
                                     anchor, completed_at = i, time.monotonic()
-                                    window = action.operation in {"wait_serial", "sample_serial"}
+                                    # A quiet UART is missing evidence, not a missed state gate.
+                                    quiet = (stream is not None and action.operation == "sample_serial"
+                                             and record["status"] == "no_data"
+                                             and record.get("window_outcome") == "window_complete")
+                                    window = action.operation in {"wait_serial", "sample_serial"} and not quiet
                                     if ((window or i in required or i in restores.values()) and record["status"] != "ok") or record["status"] == "skipped" or (
                                             record["status"] == "tool_error" and action.operation not in READ_OPERATIONS):
-                                        # A finished but empty sample window did not supply the required data.
+                                        # Required baselines, transport errors and gates remain blocking.
                                         reason = record.get("window_outcome") if record["status"] == "inconclusive" else None
                                         result["halt"] = {"action_index": i, "operation": action.operation,
                                                           "reason": reason or record.get("reason") or record["status"],
@@ -449,7 +461,10 @@ async def run_session(work, actions, token, *, timeout=SESSION_TIMEOUT, timeline
         if log.exists():
             with log.open("rb") as f:
                 data = f.read(MAX_EVIDENCE_BYTES)
-            log.write_text(data.decode("utf-8", "replace").replace(token, "[REDACTED]"), encoding="utf-8")
+            stderr = data.decode("utf-8", "replace").replace(token, "[REDACTED]")
+            log.write_text(stderr, encoding="utf-8")
+            if ci_quota_failure(records, stderr):
+                result["error_code"] = CI_QUOTA_EXHAUSTED
         result["wall_seconds"] = round(time.monotonic() - started, 3)
         # All model-visible fields are redacted too.
         clean = json.loads(json.dumps(result, ensure_ascii=False).replace(token, "[REDACTED]"))

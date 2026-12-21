@@ -9,6 +9,7 @@ from langchain.agents.middleware import ModelCallLimitMiddleware, ToolCallLimitM
 from langchain_core.messages import HumanMessage
 from langchain.agents.middleware.types import hook_config
 from .. import limits
+from ..contracts.simulation_mcp import CI_QUOTA_NOTICE
 from ..coordinator.contracts import StageResult
 from ..coordinator.store import WorkflowError
 from ..projects.service import atomic_json
@@ -255,7 +256,8 @@ class VerificationExecutor:
                     review_report_ref=folder.name, summary=(
                         f"工程审查完成；整体{record['result']['overall']}，功能{record['result']['functional_verdict']}；"
                         f"{len(record['items'])}项、{len(record['repair_requests'])}项工程修改建议。"
-                        + ("已取得仿真观测，结论范围见报告。" if record["execution_performed"] else "未确认启动仿真。")),
+                        + ("已取得仿真观测，结论范围见报告。" if record["execution_performed"] else "未确认启动仿真。")
+                        + (CI_QUOTA_NOTICE if bench.simulation.quota_exhausted else "")),
                     decisions=[str(folder / "review.md"), str(folder / "repair-requests.json")])
                 if self.emit:
                     await self.emit("verification_review", {"path": str(folder / "review.md"),

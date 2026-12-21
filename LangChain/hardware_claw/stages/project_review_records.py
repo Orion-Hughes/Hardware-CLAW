@@ -1,5 +1,6 @@
 """Host aggregation, report rendering, and current-version review handoffs."""
 import json
+from ..contracts.simulation_mcp import CI_QUOTA_NOTICE, quota_exhausted
 from ..coordinator.store import WorkflowError
 from ..projects.service import HOST_OWNED_VSCODE_FILES, digest
 from .verification_context import project_identity
@@ -28,6 +29,7 @@ def render_review(record):
              f"审查已完成；整体结论：{result['overall']}；实际功能：{result['functional_verdict']}。",
              ("已取得仿真观测；运行结论按各项实际证据与能力范围判断。本阶段未编译或烧录。" if record["execution_performed"] else
               "未确认启动仿真；本阶段未编译或烧录。静态判断不代表实际行为已验证。"),
+             *([CI_QUOTA_NOTICE] if quota_exhausted(record.get("simulation_observations", [])) else []),
              "", "## 总体说明", "", record["summary"], "", "## 审查项", ""]
     for bid, b in record.get("behaviors", {}).items():
         links = [i["item_id"] for i in record["items"] if bid in i.get("behavior_ids", [])]
@@ -38,6 +40,9 @@ def render_review(record):
                   item["criterion"], "",
                   f"- 范围：{item['scope']}；必要性：{item['priority']}；严重程度：{item['severity']}",
                   f"- 事实/观察状态：{item['actual']}", f"- 判断理由：{item['reason']}",
+                  *(f"- {bid} 固件时差（{' → '.join(bound['events'])}）："
+                    + "；".join(f"seq {v['seq'][0]} → {v['seq'][1]}：{v['delta_ms']} ms" for v in bound["measurements"])
+                    for bid, bound in item.get("measured_intervals", {}).items()),
                   "- 证据：" + ", ".join(e["ref"] for e in item["evidence"]),
                   *([f"- 根因定位（模型判断）：{item['root_cause']}"] if item.get("root_cause") else []),
                   *([f"- 反证核查：{item['alternative_check']}"] if item.get("alternative_check") else []),
@@ -137,7 +142,7 @@ def generation_review_feedback(coordinator, request):
             "previous_changes": record.get("change_summary", []),
             "repair_requests": [{k: i.get(k) for k in ("item_id", "criterion", "actual", "reason",
                                                        "recommendation", "severity", "evidence", "root_cause", "alternative_check",
-                                                       "behavior_ids", "observation_basis")}
+                                                       "behavior_ids", "observation_basis", "measured_intervals")}
                                 for i in repairs],
             "held_repair_item_ids": [i["item_id"] for i in record["repair_requests"] if i not in repairs],
             "instruction": "按整批问题修复。运行故障先复核引用行的因果解释和反证；历史未定位的运行修复建议须重新审查。"

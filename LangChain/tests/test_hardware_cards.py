@@ -110,6 +110,13 @@ class HardwareCardsTests(unittest.TestCase):
         self.assertEqual((control['name'], control['unit'], control['range']), ('distance', 'cm', [2, 400]))
         self.assertNotEqual(control['source_ref'], setting['source_ref'])
 
+    def test_inertial_control_units_and_defaults_reach_planning_profile(self):
+        controls = KnowledgeCatalog().get("mpu6050")["profile"]["generation_profile"]["controls"]
+        values = {c["name"]: (c["unit"], c["default"]) for c in controls}
+        self.assertEqual(values["accelX"], ("g", 0))
+        self.assertEqual(values["accelZ"], ("g", 1))
+        self.assertEqual(values["rotationX"], ("deg/s", 0))
+
     def test_initial_and_manual_inputs_do_not_publish_automation_controls(self):
         from hardware_claw.catalog.cards import to_profile
         card = json.loads((ROOT / 'cards/hc_sr04.json').read_text('utf8'))

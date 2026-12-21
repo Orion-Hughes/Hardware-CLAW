@@ -126,7 +126,7 @@ def simulation_evidence(project, ref, filename, offset, limit):
                 from ..projects.review_status import load_review
                 reviewed, _ = load_review(project, evaluation['review_ref'])
                 observations = [
-                    {k: o.get(k) for k in ('observation_id', 'adapter_attempt', 'execution_status', 'files')}
+                    {k: o.get(k) for k in ('observation_id', 'adapter_attempt', 'execution_status', 'error_code', 'files')}
                     for o in reviewed.get('simulation_observations', [])]
             if filename is not None:
                 raise WorkflowError('INVALID_REFERENCE', 'Agent3观测请使用返回的adapter_attempt作为ref，不能猜测属于哪次会话。')

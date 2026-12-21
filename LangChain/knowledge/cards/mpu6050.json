@@ -228,36 +228,50 @@
   "observation_controls": [
     {
       "name": "accelX",
+      "unit": "g",
+      "default": 0,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     },
     {
       "name": "accelY",
+      "unit": "g",
+      "default": 0,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     },
     {
       "name": "accelZ",
+      "unit": "g",
+      "default": 1,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     },
     {
       "name": "rotationX",
+      "unit": "deg/s",
+      "default": 0,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     },
     {
       "name": "rotationY",
+      "unit": "deg/s",
+      "default": 0,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     },
     {
       "name": "rotationZ",
+      "unit": "deg/s",
+      "default": 0,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     },
     {
       "name": "temperature",
+      "unit": "°C",
+      "default": 24,
       "type": "float",
       "source_ref": "upstream/wokwi-docs/docs/parts/wokwi-mpu6050.md"
     }

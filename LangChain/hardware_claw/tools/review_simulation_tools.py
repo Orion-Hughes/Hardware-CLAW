@@ -93,12 +93,18 @@ def make_review_simulation_tools(workbench, trace):
 
     definitions = [
         ("prepare_experiment", PrepareExperimentInput, prepare_experiment, None,
-         "Primary OFFLINE experiment planner. Each step has unique id, op and only the named arguments: "
+         "Primary OFFLINE experiment planner. For a timed process, cover one uninterrupted path FIRST: "
+         "input -> wait_event(event=actual endpoint ID, timeout_ms=host ceiling) -> snapshot/trace. "
+         "Bind the endpoint wait in that check's evidence plus a trace covering the start. For intentionally bounded "
+         "or interrupted counterprobes only, set checks[].fixed_window=true. Fixed delays cannot synchronize simulator time. "
+         "Do not prepend a short probe of the same input: it can latch the target before the main test. "
+         "Put interrupts and shorter counterprobes in a fresh session if initial state matters. Each step has unique id, op and only the named arguments: "
          "set(channel,value,optional duration_ms) waits without restoring; press(channel,duration_ms) auto-releases pressed, pulse(channel,value,duration_ms,restore), "
          "delay(duration_ms), wait_event(event,timeout_ms,optional since=inputID,optional until_event=exitID) "
          "using capabilities.observability.events IDs. Plan the whole input-response sequence. Continuous UART history "
          "is diagnostic; bind actual reads to checks. Gates only synchronize dependent operations. For intervention during a state, "
-         "until_event cancels the next input if the state already ended. "
+         "act immediately after entry and use until_event to cancel the next input if exit is already observed. "
+         "This guard cannot prove delivery before exit. If acceptance is seen only after exit, retest or leave unverified. "
          "For stable comparisons use timed inputs and observations=[{id,op:observe,during:inputID,duration_ms}, "
          "{id,op:snapshot,during:inputID,part_id OR channel}]. Centers each shorter read inside that input or delay ID. "
          "For explicit timing replace during with after and optional offset_ms, e.g. {id,op:snapshot,after:stepID,"
@@ -106,12 +112,19 @@ def make_review_simulation_tools(workbench, trace):
          "Initial passive evidence must finish before first input; other scheduled reads are parallel. "
          "Never put inline observe between inputs. Only before the first or after the last input: "
          "inline observe(duration_ms,optional since=input ID) blocks and collects serial from latest input including press/release "
-         "plus this extra duration; set since=earliest relevant input for a multi-input trace. Share that read across checks "
+         "plus this extra duration; set since=earliest relevant input for a multi-input trace. Allow time for a final "
+         "UART poll (typically 1000ms extra, not 1-10ms); prefer the endpoint wait itself if sufficient. Share that read across checks "
          "and verify serial_traces.from_input in the preview. Without input samples fresh lines. "
          "snapshot(channel) reads an output once; status means simulator status, not firmware state or pixels. "
          "snapshot(part_id) captures PNG. Checks: behavior_id, stimulus=input step ID (omit for initial baseline), "
-         "evidence=list of read step IDs, comparison. Review timing_notes and expanded timeline before running. "
-         "Missing gates or empty inline samples interrupt later steps. Host waits are not firmware time."),
+         "evidence=required read IDs (ALL must succeed), comparison. Leave auxiliary reads unbound. "
+         "For a visible event use its wait plus the screenshot, not a fresh serial window after a one-shot print. "
+         "Review timing_notes and expanded timeline before running. Total waits including all windows <=150000ms. "
+         "For timed behavior classify ALL events on that clock in event_roles, including periodic sample. "
+         "Use control unit, diagram_initial/default and firmware conversion to choose interior values beyond the threshold. "
+         "Verify actual input in readings; restore every changed channel. "
+         "Missing gates and required baselines stop inputs; "
+         "an ordinary empty sample is a gap, not a gate. Host waits are not firmware time."),
         ("prepare_mcp_observation", PrepareMCPObservationInput, prepare_mcp, None,
          "Advanced fallback only for operations unavailable in prepare_experiment. inspect_project.simulation.mcp_operations lists every operation. "
          "Supports status, serial read/write, digital pin read, controls, component PNG screenshot, analyzer VCD, "

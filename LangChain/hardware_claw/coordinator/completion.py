@@ -53,6 +53,8 @@ def delivery_lines(project):
     hi = evaluation.get("highlights") or {}
     count = f"；必需运行检查 {hi['runtime_pass']}/{hi['runtime_total']} 项通过" if hi.get("runtime_total") else ""
     lines.append(f"检查：{sim}；{verdict}{count}。")
+    if hi.get("simulation_notice"):
+        lines.append(hi["simulation_notice"])
     if evaluation.get("review_ref"):
         result = {"pass": "通过", "fail": "未通过", "unverified": "未完全验证"}
         lines.append("正式审查：" + result.get(evaluation.get("overall"), "无总体结论") + "。")

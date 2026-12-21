@@ -11,6 +11,48 @@ from hardware_claw.projects.service import ROOT
 
 
 class TimelineTests(unittest.IsolatedAsyncioTestCase):
+    def test_last_send_tracks_receipt_order_and_resets_on_gap(self):
+        stream = self.stream()
+        stream.spec["event_roles"] = {"entry":"transition"}
+        stream.log("input_sent", 0)
+        stream.ingest("[on] t=10\n", 0)
+        stream.log("release_sent", 2)
+        stream.ingest(stream.cursor.previous + "[on] t=20\n", 1)
+        stream.log("gap", reason="lost")
+        stream.ingest(stream.cursor.previous + "[on] t=30\n", 2)
+        with tempfile.TemporaryDirectory(dir=ROOT/"temp") as d:
+            edges = stream.export(Path(d), "TEST_TOKEN", 100000)["firmware_edges"]
+        self.assertEqual(edges[0]["last_send_before_receipt"]["seq"], 1)
+        self.assertEqual(edges[1]["last_send_before_receipt"], {"seq":3,"step":"next","kind":"release_sent"})
+        self.assertNotIn("last_send_before_receipt", edges[2])
+
+    def test_edges_skip_snapshots_and_do_not_bridge_clock_or_capture_gaps(self):
+        stream = self.stream()
+        stream.spec["events"]["exit"]["clock_prefix"] = "t="
+        stream.spec["events"]["tick"] = {"contains":"[sample]", "clock_prefix":"t="}
+        stream.spec["event_roles"] = {"entry":"transition", "exit":"completion", "tick":"sample"}
+        stream.ingest("[on] t=15\n[sample] t=21\n[off] t=25\n[on] t=4\n", 0)
+        stream.log("gap", reason="lost")
+        text = "[off] t=50\n[on] [off] t=51\n[on] t=59\n"
+        stream.ingest(stream.cursor.previous + text, 3)
+        with tempfile.TemporaryDirectory(dir=ROOT/"temp") as d:
+            result = stream.export(Path(d), "TEST_TOKEN", 100000)
+            edges = result["firmware_edges"]
+            self.assertEqual([e.get("delta_ms") for e in edges], [None,10,None,None,None])
+            self.assertEqual(edges[1]["from_seq"], edges[0]["seq"])
+            self.assertEqual(result["events"]["tick"]["count"], 1)
+
+    def test_unknown_role_cannot_silently_bridge_an_interval(self):
+        stream = self.stream()
+        stream.spec["events"]["exit"]["clock_prefix"] = "t="
+        stream.spec["events"]["other"] = {"contains":"[?]", "clock_prefix":"t="}
+        stream.spec["event_roles"] = {"entry":"transition", "exit":"completion", "other":"unknown"}
+        stream.ingest("[on] t=12\n[?] t=13\n[off] t=22\n", 0)
+        with tempfile.TemporaryDirectory(dir=ROOT/"temp") as d:
+            edges = stream.export(Path(d), "TEST_TOKEN", 100000)["firmware_edges"]
+            self.assertEqual([e["event"] for e in edges], ["entry", "exit"])
+            self.assertNotIn("from_seq", edges[-1])
+
     def stream(self, read=None, **opts):
         spec = {"labels":["stim","gate","next","sample"],
                 "events":{"entry":{"contains":"[on]", "clock_prefix":"t="},

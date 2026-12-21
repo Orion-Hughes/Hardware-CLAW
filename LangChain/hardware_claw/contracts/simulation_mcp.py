@@ -4,6 +4,14 @@ from pydantic import Field, model_validator
 from .project import StrictModel
 
 MCP_ACTION_LIMIT = 64
+MCP_COMBINED_WAIT_MS = 150000
+CI_QUOTA_EXHAUSTED = "WOKWI_CI_QUOTA_EXHAUSTED"
+CI_QUOTA_NOTICE = "Wokwi 本月 CI 分钟已用尽，本轮停止仿真。"
+
+
+def quota_exhausted(observations):
+    return any(o.get("error_code") == CI_QUOTA_EXHAUSTED for o in observations)
+
 
 OPERATIONS = ("wokwi_start_simulation", "wokwi_stop_simulation", "wokwi_resume_simulation",
               "wokwi_restart_simulation", "wokwi_get_status", "wokwi_write_serial",
@@ -104,16 +112,16 @@ class InspectSimulationInput(StrictModel):
                                    "wokwi_resume_simulation"} or
                    a.operation == "wokwi_read_serial" and a.arguments.get("clear") is not False for a in self.actions):
                 issues.append("Background reads require one continuous session without serial clear")
-            if max(foreground_ms, last_read_ms) > 150000:
+            if max(foreground_ms, last_read_ms) > MCP_COMBINED_WAIT_MS:
                 issues.append("Background schedule exceeds 150000ms including offsets")
         if explicit > 60000:
             issues.append(f"Total explicit wait exceeds 60 seconds: {explicit}ms, reduce wait by at least {explicit-60000}ms")
-        if combined > 150000:
+        if combined > MCP_COMBINED_WAIT_MS:
             issues.append(f"Combined worst-case waits/windows exceed 150s host budget: {combined}ms, "
-                          f"reduce combined total by at least {combined-150000}ms")
+                          f"reduce combined total by at least {combined-MCP_COMBINED_WAIT_MS}ms")
             if windows:
                 index, longest = max(windows, key=lambda row: row[1])
-                available = longest - (combined - 150000)
+                available = longest - (combined - MCP_COMBINED_WAIT_MS)
                 if available > 0 and explicit <= 60000:
                     issues.append(f"Keeping other actions unchanged leaves {available}ms for actions[{index}]. "
                                   "Rebalance instead if this would miss the target. Each window must stay <=90000ms")

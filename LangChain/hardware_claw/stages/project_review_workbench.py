@@ -96,7 +96,7 @@ class ProjectReviewWorkbench:
                     "documents": [{"ref": ref, "purpose": d["purpose"]} for ref, d in c["documents"].items()],
                     "next_action": "批读接线、固件引脚配置与必要资料，交接确证问题、阻塞及依据。"}
         return {"project_id": c["project_id"], "project_version": c["project_version"],
-            "mode": "engineering_review_not_test_plan", "execution_available": self.simulation.policy.enabled,
+            "mode": "engineering_review_not_test_plan", "execution_available": self.simulation.sessions_remaining > 0,
             "categories": list(CATEGORIES),
             "source_lines": [{"line": i, "ref": f"requirement:{i}", "text": text}
                              for i, text in enumerate(c["spec_lines"], 1) if text.strip()],
@@ -120,7 +120,7 @@ class ProjectReviewWorkbench:
                 "reuse_host_checks": "直接引用host:H编号，不重复创建同内容工程交付项",
                 "host_owned_files": ["diagram.json", "platformio.ini", "wokwi.toml"],
                 "delivery_ownership": "固件复制和VS Code导出由宿主负责；无当前交付是缺证据，不默认要求Agent2手写受控文件"},
-            "capabilities": c["capabilities"] | {"execution_available": self.simulation.policy.enabled},
+            "capabilities": c["capabilities"] | {"execution_available": self.simulation.sessions_remaining > 0},
             "simulation": self.simulation.capabilities(), "source_gaps": c["source_gaps"],
             "review_history": history_overview(self.history),
             "next_action": (("依据已有B编号选择实验，按需回读依据。" if self.behaviors else
@@ -172,6 +172,10 @@ class ProjectReviewWorkbench:
         saved = []
         for row in behaviors:
             row = dict(row, requirement_lines=sorted(set(row["requirement_lines"])))
+            if row.get("firmware_interval") is not None:
+                events = self.context["capabilities"].get("observability", {}).get("events", {})
+                if set(row["firmware_interval"]) - set(events) - {"?"}:
+                    raise ValueError(f"firmware_interval 只接受观测表事件键 {list(events)}；未打印端点用 ?。")
             if not row["requirement_lines"] or set(row["requirement_lines"]) - lines:
                 raise ValueError("行为须引用有效的原始需求行。")
             ident = next((k for k, v in staged.items() if v == row), f"B{len(staged)+1}")
@@ -255,7 +259,8 @@ class ProjectReviewWorkbench:
                 oid = item.get("experiment_observation_id")
                 if oid:
                     if item["scope"] != "runtime" or item["verdict"] not in {"pass", "fail"}:
-                        raise ValueError("只有实际运行pass/fail使用experiment_observation_id。")
+                        raise ValueError("只有实际运行pass/fail使用experiment_observation_id。其余删除此字段；"
+                                         "unverified 保留行为编号，填 next_action=collect_evidence 和具体补测 recommendation。")
                     existing = {e["ref"] for e in item["evidence"]}
                     item["evidence"].extend({"ref": ref} for ref in self.simulation.experiment_refs(oid, bids)
                                             if ref not in existing)
@@ -314,9 +319,28 @@ class ProjectReviewWorkbench:
             self.resources.report_providers["item:" + ident] = lambda ident=ident: self.items[ident]
         self.next_item = next_id
         self.persist()
+        followup = self._followup()
         return {"saved": [{k: i[k] for k in ("item_id", "criterion", "verdict")} for i in prepared],
                 "revision": self.revision, "coverage": self._coverage(),
-                "instruction": "只补coverage缺口，不重写已存项。无缺口时检查并提交；保存成功不是工程通过。"}
+                **({"followup": followup} if followup else {}),
+                "instruction": "coverage 只检查报告完整性。先处理可补测的 followup，用原 item_id 更新；否则检查并提交。"}
+
+    def _followup(self):
+        """Advisory only: an assessed requirement can still be missing runnable evidence."""
+        sim = self.simulation
+        remaining = sim.sessions_remaining
+        if not remaining or not sim.execution_performed:
+            return None
+        unresolved = {bid: item["item_id"] for item in self.items.values()
+                      if item["scope"] == "runtime" and item["priority"] == "required"
+                      and item["verdict"] == "unverified" for bid in item.get("behavior_ids", [])}
+        pending = {bid: aid for bid, aid in unresolved.items()
+                   if self.behaviors[bid]["observable"] != "physical"
+                   and "?" not in (self.behaviors[bid].get("firmware_interval") or [])}
+        if pending:
+            return {"sessions_remaining": remaining, "unverified": pending,
+                    "instruction": "逐项核对原需求。仍能取得新证据的，先用新会话补测未施加的输入或未采集的输出，"
+                                   "只安排最短必要路径；已有读数先复用。不可测、仅额外要求或无新办法则不重跑。"}
 
     def remove_item(self, item_id):
         if item_id not in self.items:
@@ -399,7 +423,9 @@ class ProjectReviewWorkbench:
         functional = ("fail" if any(i["verdict"] == "fail" for i in runtime) else
                       "unverified" if not runtime or coverage["unassessed_behaviors"] or any(i["verdict"] == "unverified" for i in runtime)
                       or not any(i["verdict"] == "pass" for i in runtime) else "pass")
+        followup = self._followup()
         return {"valid": not errors, "errors": errors, "coverage": coverage, "counts": counts,
+                **({"followup": followup} if followup else {}),
                 "comparison": comparison,
                 "overall": overall, "functional_verdict": functional,
                 "verdict_basis": "model_assessment_of_cited_evidence_not_independent_physical_proof",

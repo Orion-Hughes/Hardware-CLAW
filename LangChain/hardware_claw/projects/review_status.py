@@ -1,6 +1,7 @@
 """Current review overlay; immutable exports and historical failures are never rewritten."""
 import json
 import re
+from ..contracts.simulation_mcp import CI_QUOTA_NOTICE, quota_exhausted
 from .service import digest, atomic_json
 
 
@@ -53,7 +54,8 @@ def review_highlights(record):
     pending = sorted((i for i in items if i["verdict"] == "fail" or
                       (i["priority"] == "required" and i["verdict"] == "unverified")),
                      key=lambda i: (i["verdict"] != "fail", i["scope"] != "runtime"))
-    return {"runtime_pass": sum(i["verdict"] == "pass" for i in runtime),
+    return {**({"simulation_notice": CI_QUOTA_NOTICE} if quota_exhausted(record.get("simulation_observations", [])) else {}),
+            "runtime_pass": sum(i["verdict"] == "pass" for i in runtime),
             "runtime_total": sum(i["verdict"] != "not_applicable" for i in runtime),
             "issues": [{"id": i["item_id"], "verdict": i["verdict"], "reason": i["reason"],
                         "criterion": i.get("criterion", ""), "priority": i["priority"]}

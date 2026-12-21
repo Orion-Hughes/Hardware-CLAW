@@ -15,12 +15,13 @@ from langchain_core.outputs import ChatGeneration, ChatResult
 from hardware_claw.contracts.review_simulation import PrepareObservationInput, RunObservationInput
 from hardware_claw.coordinator import Coordinator, TaskStore, WorkflowError
 from hardware_claw.projects.service import ROOT, atomic_json
-from hardware_claw.contracts.simulation_mcp import MCPAction
+from hardware_claw.contracts.simulation_mcp import CI_QUOTA_EXHAUSTED, CI_QUOTA_NOTICE, MCPAction
 from hardware_claw.adapters.wokwi_mcp import run_session
 from hardware_claw.stages.project_review_context import review_context
 from hardware_claw.stages.project_review_records import checked_review
 from hardware_claw.stages.project_review_workbench import ProjectReviewWorkbench
-from hardware_claw.stages.review_simulation import SimulationPolicy, compile_observation
+from hardware_claw.stages.review_simulation import (SimulationPolicy, compile_observation, interval_gap,
+                                                    measured_intervals, missed_gate, stimulus_context)
 from hardware_claw.stages.verification import attach_verification
 from hardware_claw.stages.verification_cases import VerificationInputError
 from hardware_claw.stages.verification_context import project_identity
@@ -33,6 +34,123 @@ from hardware_claw.contracts.review_simulation import PrepareExperimentInput
 
 
 class ObservationCompileTests(unittest.TestCase):
+    def test_interval_gap_diagnoses_unreached_stimulus_before_missing_endpoint(self):
+        plan = {"named": {"labels": ["ready", "change"]}}
+        obs = {"halt": {"action_index": 0, "reason": "not_triggered"}}
+        ex = {"stimulus_index": 1, "stimulus": "change"}
+        for available in (True, False):
+            d = interval_gap(plan, obs, ex, ["a", "b"], can_retry=available)
+            self.assertIn("ready", d["timing_gap"])
+            self.assertIn("未执行刺激 change", d["timing_gap"])
+            self.assertEqual("retry" in d, available)
+        obs["halt"]["action_index"] = None
+        self.assertNotIn("retry", interval_gap(plan, obs, ex, ["a", "b"], can_retry=True))
+
+    def test_interval_gap_distinguishes_prior_event_missing_binding_and_clock_break(self):
+        actual = {"inputs": [dict(kind="input_sent", seq=5, action=0)],
+                  "events": {"a":{"first":{"seq":6}}, "b":{"first":{"seq":2}}}}
+        def diagnose():
+            return interval_gap({}, {"actual_timeline":actual}, {"stimulus_index":0},
+                                ["a","b"], can_retry=True)["timing_gap"]
+        self.assertIn("刺激前", diagnose())
+        actual["events"]["b"]["last"] = {"seq":7}
+        self.assertIn("未形成", diagnose())
+        actual["firmware_edges"] = [dict(seq=6, event="a"), dict(seq=7, event="b", from_seq=6)]
+        self.assertIn("绑定读数", diagnose())
+        actual["omitted_edges"] = 1
+        self.assertIn("不完整", diagnose())
+        actual.clear()
+        actual.update(events={"a": {"first":{"seq":1}}})
+        self.assertIn("发送记录", diagnose())
+        self.assertIn("未记录到", interval_gap({}, {"actual_timeline":actual}, {},
+                                               ["a","b"], can_retry=True)["timing_gap"])
+
+    def test_stimulus_context_is_bounded_by_next_send_and_never_claims_acceptance(self):
+        actual = dict(inputs=[dict(kind="input_sent", seq=4, action=1, step="a"),
+                              dict(kind="release_sent", seq=6, action=3, step="a"),
+                              dict(kind="input_sent", seq=8, action=4, step="b")],
+                      firmware_edges=[dict(seq=i, event=e, firmware_ms=100*i)
+                                      for i, e in [(3, "begin"), (7, "exit"), (9, "other")]])
+        a = stimulus_context(actual, 1)
+        self.assertEqual(a["previous_listed_edge"]["seq"], 3)
+        self.assertEqual(a["next_send_seq"], 6)
+        self.assertIsNone(a["first_listed_edge_before_next_send"])
+        b = stimulus_context(actual, 4)
+        self.assertEqual(b["first_listed_edge_before_next_send"]["event"], "other")
+        self.assertIsNone(b["next_send_seq"])
+        for index in (None, 3, 17):
+            self.assertIsNone(stimulus_context(actual, index))
+
+    def test_gate_diagnosis_distinguishes_earlier_event_from_timeout(self):
+        plan = {"named": {"labels": ["input", "wait"], "steps": [
+            dict(id="wait", op="wait_event", event="changed", timeout_ms=5000)]},
+            "actions": [{}, {"arguments": {"since_action": 0}}]}
+        actual = {"inputs": [dict(kind="input_sent", action=0, step="input", seq=12)],
+                  "events": {"changed": {"first": {"seq": 7}}}}
+        obs = dict(halt=dict(reason="not_triggered", action_index=1), actual_timeline=actual)
+        self.assertEqual(missed_gate(plan, obs)["previous_event_seq"], 7)
+        plan["timeline"] = {"actions": [{}, {"held_controls": {
+            "key.pressed": {"value":1, "from_index":0}, "dial.x": {"value":0, "from_index":4}}}]}
+        hint = missed_gate(plan, obs)
+        self.assertEqual(hint["send_seq"], {"key.pressed":12, "dial.x":None})
+        self.assertIn("固件读数", hint["scope"])
+        actual["events"]["changed"]["last"] = {"seq": 15}
+        self.assertNotIn("previous_event_seq", missed_gate(plan, obs))
+        self.assertIsNone(missed_gate({}, obs))
+        self.assertIsNone(missed_gate(plan, {}))
+
+    def test_intervals_must_be_after_stimulus_and_in_same_behaviors_formal_windows(self):
+        observation = dict(actual_timeline={
+            "inputs": [{"kind": "input_sent", "seq": 5, "action": 0}],
+            "firmware_edges": [
+                dict(seq=2, event="start", firmware_ms=0),
+                dict(seq=3, event="end", firmware_ms=4, from_seq=2, delta_ms=4),
+                dict(seq=8, event="start", firmware_ms=10),
+                dict(seq=12, event="end", firmware_ms=30, from_seq=8, delta_ms=20)]},
+            records=[dict(window_summary=dict(serial_seq_range=r)) for r in ([2,8],[10,12])],
+            read_results=[dict(step_index=i+1, adapter_record_index=i, operation="wait_serial",
+                               evidence_ref="registered") for i in range(2)])
+        ex = dict(stimulus_index=0, read_indices=[1,2])
+        pair = ["start", "end"]
+        self.assertEqual(measured_intervals(observation, ex, pair),
+                         [dict(seq=[8,12], firmware_ms=[10,30], delta_ms=20)])
+        for change in ({"read_indices":[1]}, {"read_indices":[2]}, {"stimulus_index":9}):
+            self.assertFalse(measured_intervals(observation, ex | change, pair))
+        self.assertFalse(measured_intervals(observation, ex, ["?", "end"]))
+        observation["read_results"][0].pop("evidence_ref")
+        self.assertFalse(measured_intervals(observation, ex, pair))
+
+    def test_bound_endpoints_do_not_borrow_another_cycle_from_a_shared_trace(self):
+        plan = dict(named=dict(labels=["pulse", "first", "second", "trace"],
+                               steps=[dict(id=k, op="wait_event", event="end") for k in ("first", "second")]))
+        actual = dict(inputs=[dict(kind="input_sent", seq=1, action=0),
+                              dict(kind="release_sent", seq=3, action=0)],
+                      events={"start":{"first":{"seq":2}}, "end":{"first":{"seq":4}}},
+                      firmware_edges=[dict(seq=2, event="start", firmware_ms=10),
+                                      dict(seq=4, event="end", firmware_ms=30, from_seq=2, delta_ms=20),
+                                      dict(seq=5, event="start", firmware_ms=60),
+                                      dict(seq=6, event="end", firmware_ms=90, from_seq=5, delta_ms=30)])
+        obs = dict(actual_timeline=actual,
+                   records=[dict(window_summary=dict(serial_seq_range=span), window_outcome="triggered")
+                            for span in ([4,4], [6,6], [2,6])],
+                   read_results=[dict(step_index=i, adapter_record_index=i-1, evidence_ref="bound",
+                                      operation="sample_serial" if i == 3 else "wait_serial") for i in (1,2,3)])
+        pair = ["start", "end"]
+        def deltas(*indices):
+            ex = dict(stimulus_index=0, read_indices=indices)
+            return [t["delta_ms"] for t in measured_intervals(obs, ex, pair, plan=plan)]
+        self.assertEqual(deltas(1,3), [20])
+        self.assertEqual(deltas(2,3), [30])
+        self.assertEqual(deltas(1,2,3), [20,30])
+        self.assertEqual(deltas(3), [20,30])  # Deliberate fixed window without endpoint waits.
+        obs["records"][0]["window_outcome"] = "not_triggered"
+        self.assertEqual(deltas(1,3), [])
+        obs["records"][0]["window_outcome"] = "triggered"
+        actual["firmware_edges"][1].pop("from_seq")
+        self.assertEqual(deltas(1,3), [])
+        gap = interval_gap(plan, obs, dict(stimulus_index=0, read_indices=[1,3]), pair, can_retry=True)
+        self.assertIn("其他轮次", gap["timing_gap"])
+
     def test_reverse_index_reports_exact_mentions_without_assigning_evidence(self):
         checks = [dict(behavior_id="B1", evidence=["pre"], comparison="pre、pre-2 和 pre-2，extra_1；不可匹配 pre-21"),
                   dict(behavior_id="B2", evidence=["pre", "pre-2"], comparison="pre-2,pre; extra_10")]
@@ -231,6 +349,91 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         sim = (bench or self.bench).simulation
         return sim.prepare("Observe fixture only", [
             {"action": "read", "channel": "serial", "wait_before_ms": 100, "clear": True}])
+
+    async def test_retry_changes_prefix_when_gate_event_already_happened(self):
+        sim = self.bench.simulation
+        steps = [dict(id="key", op="set", channel="key.pressed", value=1),
+                 dict(id="gate", op="wait_event", event="edge", timeout_ms=5000)]
+        self.bench.context["capabilities"]["observability"] = {"events": {"edge": {"contains": "[edge]"}}}
+        self.bench.context["io_map"]["inputs"]["key.pressed"] = dict(
+            action="set", operation="wokwi_set_control", range=[0, 1], type="int",
+            arguments={"partId": "key", "control": "pressed"})
+        checks = [dict(behavior_id="B1", stimulus="key", evidence=["gate"], comparison="responds")]
+        with patch.object(sim, "prepare_mcp", return_value={}) as save:
+            sim.prepare_experiment("first", steps, checks)
+            sim.plans["p"] = {"named": save.call_args.kwargs["named"], "actions": save.call_args.args[1]}
+            sim.observations["o"] = {"plan_id": "p", "halt": dict(reason="not_triggered", action_index=1),
+                "actual_timeline": {"inputs": [dict(kind="input_sent", action=0, step="key", seq=7)],
+                                    "events": {"edge": {"first": {"seq": 3}}}}}
+            with self.assertRaisesRegex(ValueError, "重复上次"):
+                sim.prepare_experiment("retry", [steps[0], steps[1] | {"timeout_ms": 15000}], checks)
+            sim.prepare_experiment("different", [steps[0] | {"value": 0}, steps[1]], checks)
+
+    async def test_review_followup_is_advisory_and_respects_session_limit(self):
+        bench = self.make_bench(SimulationPolicy(enabled=True, max_sessions=2))
+        bench.items["A1"] = dict(scope="runtime", priority="required", verdict="unverified",
+                                 behavior_ids=["B1"], item_id="A1")
+        self.assertIsNone(bench._followup())
+        bench.simulation.observations["o"] = {"execution_performed": True}
+        bench.simulation.sessions_used = 1
+        self.assertEqual(bench._followup()["unverified"], {"B1": "A1"})
+        bench.behaviors["B1"]["firmware_interval"] = ["?", "done"]
+        self.assertIsNone(bench._followup())
+        bench.behaviors["B1"]["firmware_interval"] = None
+        bench.simulation.sessions_used = 2
+        self.assertIsNone(bench._followup())
+
+    async def test_quota_stops_only_this_review_and_keeps_previous_evidence(self):
+        from hardware_claw.coordinator.followup import evidence_offer
+        from hardware_claw.coordinator.completion import delivery_lines
+        from hardware_claw.projects.review_status import review_highlights
+        policy = SimulationPolicy(enabled=True, max_sessions=3)
+        bench = self.make_bench(policy)
+        sim = bench.simulation
+        first, second = self.prepare(bench), self.prepare(bench)
+        with patch("hardware_claw.adapters.wokwi_mcp.run_session", side_effect=self.fake_session), \
+             patch("hardware_claw.adapters.wokwi_mcp.read_token", return_value="OFFLINE_FIXTURE"), \
+             patch("hardware_claw.adapters.wokwi_mcp.CLI", Path(__file__)):
+            prior = await sim.run(first["plan_id"])
+        sim.executor = AsyncMock(return_value=dict(execution_status="tool_error", attempt="a"*32,
+            records=[{"operation":"wokwi_start_simulation","status":"tool_error"}], error_code=CI_QUOTA_EXHAUSTED))
+        failed = await sim.run(second["plan_id"])
+        self.assertEqual(failed["error_code"], CI_QUOTA_EXHAUSTED)
+        self.assertIn(CI_QUOTA_NOTICE, failed["note"])
+        self.assertFalse(failed["execution_performed"])
+        self.assertTrue(sim.execution_performed)
+        self.assertEqual(failed["sessions_remaining"], 0)
+        self.assertTrue(sim.capabilities()["execution_enabled"])
+        self.assertFalse(bench.overview()["execution_available"])
+        self.assertFalse(sim.capabilities()["execution_available"])
+        third = self.prepare(bench)
+        self.assertIn(CI_QUOTA_NOTICE, third["next_action"])
+        with patch.object(sim, "_preflight", side_effect=AssertionError("must not preflight")):
+            with self.assertRaises(WorkflowError) as caught:
+                await sim.run(third["plan_id"])
+            self.assertEqual(caught.exception.code, CI_QUOTA_EXHAUSTED)
+            self.assertTrue((await sim.run(second["plan_id"]))["reused_record"])
+        sim.executor.assert_awaited_once()
+        self.assertEqual(sim.sessions_used, 2)
+        self.assertIn("TRANSPORT_FIXTURE_ONLY", sim.read(prior["observation_id"], "response-001.json")["content"])
+        bench.items["A1"] = dict(scope="runtime", priority="required", verdict="unverified",
+                                 behavior_ids=["B1"], item_id="A1")
+        self.assertIsNone(bench._followup())
+        report = {"simulation_observations": [prior, failed], "items": []}
+        self.assertIsNone(evidence_offer(self.c, report, {}))
+        self.assertIn(CI_QUOTA_NOTICE, delivery_lines(dict(project_id="test", version=1,
+            evaluation={"highlights": review_highlights(report)})))
+        self.assertEqual(self.make_bench(policy).simulation.sessions_remaining, 3)
+
+    async def test_transient_launch_error_does_not_block_fresh_plan(self):
+        bench = self.make_bench(SimulationPolicy(enabled=True, max_sessions=3))
+        sim = bench.simulation
+        sim.executor = AsyncMock(return_value=dict(execution_status="tool_error", attempt="a"*32,
+            records=[{"operation":"wokwi_start_simulation","status":"tool_error"}]))
+        for remaining in (2, 1):
+            result = await sim.run(self.prepare(bench)["plan_id"])
+            self.assertEqual(result["sessions_remaining"], remaining)
+        self.assertEqual(sim.executor.await_count, 2)
 
     async def test_plan_must_be_immutable_and_current_before_reserving(self):
         bench = self.make_bench(SimulationPolicy(enabled=True, max_sessions=1))
@@ -435,8 +638,12 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["halt"]["reason"], "not_triggered")
         self.assertEqual(result["functional_verdict"], "not_assessed_by_transport")
         self.assertEqual(len(sim.experiment_refs(result["observation_id"], ["B1"])), 1)
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "B2.*1:inconclusive.*2:not_collected.*unverified.*collect_evidence"):
             sim.experiment_refs(result["observation_id"], ["B2"])
+        sim.plans["other"] = {"experiments": [{"behavior_id": "B3"}]}
+        sim.observations["previous"] = {"plan_id": "other"}
+        with self.assertRaisesRegex(ValueError, "登记过B3的会话.*previous.*unverified"):
+            sim.experiment_refs(result["observation_id"], ["B3"])
 
     async def test_runtime_pass_fail_use_real_registered_delivered_refs_and_aggregate(self):
         for verdict in ("pass", "fail"):
@@ -513,6 +720,19 @@ class ObservationRuntimeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(VerificationInputError):
             other.save_items([assessment("runtime_quality", scope="runtime",
                 evidence=[{"ref": observed["read_results"][0]["evidence_ref"]}])])
+
+    async def test_read_without_timed_endpoints_cannot_support_duration_pass_or_fail(self):
+        bench, result = await self.collect()
+        bench.behaviors["B1"]["firmware_interval"] = ["?", "?"]
+        ref = result["read_results"][0]["evidence_ref"]
+        for verdict in ("pass", "fail"):
+            item = assessment("runtime_quality", scope="runtime", verdict=verdict, evidence=[{"ref": ref}])
+            if verdict == "fail":
+                item.update(severity="major", next_action="collect_evidence", recommendation="Find both edges.")
+            with self.assertRaises(VerificationInputError) as caught:
+                bench.save_items([item])
+            self.assertIn("measured_intervals", str(caught.exception.issues))
+        self.assertFalse(bench.items)
 
     async def test_source_ack_unknown_or_unread_observations_cannot_prove_runtime(self):
         bench, result = await self.collect(steps=[
@@ -753,7 +973,7 @@ class MCPTransportCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.tmp.cleanup()
 
     async def invoke_transport(self, failure=None, slow_stop=False, *, actions=None, reject=None, snapshots=None,
-                               spec=None, hook=None, timeout=5):
+                               spec=None, hook=None, timeout=5, stderr=""):
         operations = self.operations
         async def initialize():
             server = {"name": "fixture", "version": "fixture"}
@@ -786,6 +1006,7 @@ class MCPTransportCleanupTests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def stdio(*args, **kwargs):
             try:
+                kwargs["errlog"].write(stderr)
                 yield object(), object()
             finally:
                 self.closed = True
@@ -834,6 +1055,17 @@ class MCPTransportCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["records"][2]["window_summary"]["line_count"],2)
         self.assertEqual(result["records"][3]["window_summary"]["matched_event_firmware_ms"],37)
         self.assertEqual(result["actual_timeline"]["lines"],3)
+
+    async def test_v2_quiet_observe_does_not_cancel_independent_picture(self):
+        async def hook(op, args):
+            if op == "wokwi_read_serial":
+                return SimpleNamespace(isError=False, content=[SimpleNamespace(type="text", text="")])
+        steps = [dict(id="quiet",op="observe",duration_ms=200),dict(id="pic",op="snapshot",part_id="p")]
+        checks = [dict(behavior_id="B1",evidence=["quiet","pic"],comparison="independent reads")]
+        result = await self.named(steps, checks, [], hook)
+        self.assertEqual(result["records"][1]["status"],"no_data",result)
+        self.assertIn("wokwi_take_screenshot",self.operations)
+        self.assertEqual(result["execution_status"],"completed_with_gaps")
 
     async def test_v2_slow_failed_baseline_blocks_input(self):
         async def hook(op, args):
@@ -1035,6 +1267,19 @@ class MCPTransportCleanupTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(result["halt"], {"action_index": 0, "operation": op,
                                                   "reason": reason, "skipped_action_count": 1})
                 self.assertNotIn("wokwi_read_serial", self.operations)
+
+    async def test_ci_quota_requires_official_stderr_and_failed_launch(self):
+        msg = "Error: API Error: You have used up your Free plan monthly CI minute quota. Please upgrade."
+        failed = await self.invoke_transport(reject="wokwi_start_simulation", stderr="OFFLINE_FIXTURE\n" + msg)
+        self.assertEqual(failed["error_code"], CI_QUOTA_EXHAUSTED)
+        self.assertEqual(failed["execution_status"], "tool_error")
+        self.assertNotIn("OFFLINE_FIXTURE", (self.work / "server.log").read_text("utf8"))
+        self.assertEqual(failed["cleanup_status"], "stop_acknowledged")
+        for op, stderr in (("wokwi_start_simulation", "Connection closed"), ("wokwi_read_serial", msg),
+                           ("wokwi_start_simulation", "UART: " + msg)):
+            self.work = Path(tempfile.mkdtemp(dir=self.tmp.name))
+            result = await self.invoke_transport(reject=op, stderr=stderr)
+            self.assertNotEqual(result.get("error_code"), CI_QUOTA_EXHAUSTED)
 
     async def test_transport_exception_still_stops_and_closes(self):
         result = await self.invoke_transport(RuntimeError("OFFLINE_FIXTURE"))

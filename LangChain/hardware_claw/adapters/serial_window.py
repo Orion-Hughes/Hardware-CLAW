@@ -69,6 +69,9 @@ def window_summary(window, args):
                "last_read_offset_ms": window["last_read_offset_ms"],
                "time_basis": "offsets and timeout: host; firmware_ms: declared log field only",
                "last_lines": [r["line"][:240] for r in rows[-3:]]}
+    if rows and "seq" in rows[0]:
+        # A successful named window returns every serial line between these rows.
+        summary["serial_seq_range"] = [rows[0]["seq"], rows[-1]["seq"]]
     if "clock_prefix" in args:
         summary["clock_prefix"] = args["clock_prefix"]
         match = window.get("match_index")

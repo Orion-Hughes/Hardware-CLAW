@@ -47,6 +47,9 @@ class ReviewBehavior(StrictModel):
     expected: str = Field(min_length=1, max_length=800, description="One independently falsifiable observable behavior, not an implementation step.")
     observable: Literal["serial", "logic", "waveform", "visible", "physical"] = Field(
         description="Choose the required evidence: serial=firmware text, logic=digital GPIO level only (not application logic), waveform=VCD timing, visible=simulated appearance, physical=real hardware only.")
+    firmware_interval: list[str] | None = Field(default=None, min_length=2, max_length=2,
+        description="For a duration/threshold measured by firmware: [start_event_id,end_event_id] from observability; "
+                    "use '?' for an unlogged edge. Not for state/order, periodic rate, or VCD. Split these claims.")
 
 
 class BehaviorsInput(ReviewBatchInput):

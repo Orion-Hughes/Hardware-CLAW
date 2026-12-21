@@ -208,6 +208,9 @@ class ContinuousTimeline:
         # Offsets are characters in the exact redacted file served by read_evidence.
         parts, offsets, chars, size = [], {}, 2, 4
         inputs, events = [], {}
+        roles = self.spec.get("event_roles", {})
+        edges, previous, last_clock, omitted = [], None, None, 0
+        latest_send = None
         for row in self.rows:
             text = json.dumps(row, ensure_ascii=False).replace(token, "[REDACTED]")
             size += len(text.encode()) + 2
@@ -215,6 +218,34 @@ class ContinuousTimeline:
                 break
             if "step" in row:
                 offsets.setdefault(row["step"], chars)
+            if row["kind"] == "gap":
+                previous = last_clock = None
+                latest_send = None
+            if row["kind"] in {"input_sent", "release_sent", "emergency_release_sent"}:
+                # Receipt order only: pending UART output can arrive after an RPC.
+                latest_send = {"seq":row["seq"], "step":row.get("step"), "kind":row["kind"]}
+            if row["kind"] == "serial" and row["events"]:
+                key = row["events"][0]
+                stamp = row.get("firmware_ms", {}).get(key)
+                prefix = self.spec["events"][key].get("clock_prefix")
+                role = roles.get(key)
+                if len(row["events"]) != 1 or stamp is None or not prefix or role in {None, "unknown"}:
+                    previous = last_clock = None
+                else:
+                    if last_clock and (prefix != last_clock[0] or stamp < last_clock[1]):
+                        previous = None
+                    last_clock = (prefix, stamp)
+                    if role != "sample":
+                        edge = {"event":key, "seq":row["seq"], "firmware_ms":stamp, "offset":chars}
+                        if latest_send:
+                            edge["last_send_before_receipt"] = latest_send
+                        if previous:
+                            edge.update(from_seq=previous["seq"], delta_ms=stamp-previous["firmware_ms"])
+                        if len(edges) < 48:
+                            edges.append(edge)
+                        else:
+                            omitted += 1
+                        previous = edge
             if row["kind"] in {"input_sent", "release_sent", "input_reply", "skipped",
                                "emergency_release_sent", "emergency_release_reply"}:
                 inputs.append({k: row[k] for k in ("step", "action", "seq", "host_ms", "kind",
@@ -233,6 +264,8 @@ class ContinuousTimeline:
                    "inputs":inputs, "events":events, "truncated":len(parts) != len(self.rows),
                    "gaps":[g["reason"] for g in self.gaps[:8]], "step_offsets":offsets,
                    "time_basis":"host_ms relative to session; firmware_ms independent"}
+        if roles:
+            summary.update(planner_event_roles=roles, firmware_edges=edges, omitted_edges=omitted)
         if len(parts) != len(self.rows):
             summary["gaps"].append("evidence_limit")
         if parts:

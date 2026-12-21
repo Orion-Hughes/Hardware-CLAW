@@ -2,7 +2,8 @@ import unittest
 
 from hardware_claw.contracts.review_simulation import PrepareExperimentInput
 from hardware_claw.contracts.simulation_mcp import InspectSimulationInput
-from hardware_claw.stages.experiment_compiler import compile_experiment, execution_spec, timeline, timing_notes
+from hardware_claw.stages.experiment_compiler import (check_interval_plan, check_interval_roles,
+    compile_experiment, execution_spec, interval_notes, interval_scope, timeline, timing_notes)
 
 
 class CompilerTests(unittest.TestCase):
@@ -31,6 +32,132 @@ class CompilerTests(unittest.TestCase):
         for broken in [pulse | {"restore": None}, pulse | {"restore": 2}, self.press | {"channel": "dial.x"}]:
             with self.assertRaises(ValueError):
                 self.compile([self.press, broken | {"id": "bad"}, self.sample])
+
+    def test_wait_budget_names_steps_and_preserves_requested_stimulus(self):
+        first = self.gate | {"timeout_ms": 80000}
+        second = first | {"id": "end"}
+        with self.assertRaisesRegex(ValueError, "161620ms.*11620ms.*end.timeout_ms=68380.*seen.timeout_ms=68380"):
+            self.compile([self.press, first, second, self.sample])
+        self.assertEqual(first["timeout_ms"], 80000)
+        self.compile([self.press, first, second | {"timeout_ms": 68380}, self.sample])
+
+    def test_quiet_after_boot_only_warns_for_blocking_baseline(self):
+        for refs in (["seen", "log"], ["seen"]):
+            steps = [self.gate, self.sample, self.press]
+            actions, labels, ex = self.compile(steps, stimulus=None, evidence=refs)
+            spec = execution_spec(self.context, {"steps": steps, "labels": labels}, actions, ex)
+            notes = timing_notes(timeline(actions, labels, spec), ex, spec)
+            self.assertEqual(any("阻断 tap" in n and "seen" in n for n in notes), "log" in refs)
+
+    def test_gate_preview_tracks_expanded_controls_without_rewriting_actions(self):
+        level = dict(id="level", op="set", channel="dial.x", value=.5)
+        pulse = dict(id="pulse", op="pulse", channel="dial.x", value=-1, restore=0, duration_ms=400)
+        steps = [self.gate, level, level | {"id":"same"}, self.gate | {"id":"first"},
+                 self.press, pulse, self.gate | {"id":"last"}]
+        actions, labels, ex = compile_experiment(self.context, steps, [], continuous=True)
+        spec = execution_spec(self.context, {"steps": steps, "labels": labels}, actions, ex)
+        rows = timeline(actions, labels, spec)["actions"]
+        self.assertEqual(rows[0]["held_controls"], {})
+        self.assertEqual(rows[3]["held_controls"], {"dial.x": {"value":.5, "step":"level", "from_index":1}})
+        expected = {"dial.x": {"value":0, "step":"pulse", "from_index":len(actions)-2},
+                    "key.pressed": {"value":0, "step":"tap", "from_index":6}}
+        self.assertEqual(rows[-1]["held_controls"], expected)
+        self.assertNotIn("held_controls", str(actions))
+        self.assertNotIn("held_controls", str(timeline(actions, labels)))
+        restart = {"operation":"wokwi_restart_simulation", "arguments":{}}
+        resumed = timeline(actions + [restart, actions[0]], labels + ["restart", "again"], spec)
+        self.assertEqual(resumed["actions"][-1]["held_controls"], {})
+
+    def test_interval_preview_distinguishes_interruption_from_natural_completion(self):
+        level = dict(id="level", op="set", channel="dial.x", value=.5)
+        steps = [self.press, level, level | {"id":"repeat"}, self.gate, self.sample,
+                 level | {"id":"after", "value":0}]
+        def scope(seq, refs, fixed=False):
+            check = dict(behavior_id="B1", stimulus="tap", evidence=refs, comparison="compare", fixed_window=fixed)
+            actions, labels, ex = compile_experiment(self.context, seq, [check], continuous=True)
+            plan = dict(named=dict(steps=seq, checks=[check]), timeline=timeline(actions, labels),
+                        behavior_snapshot={"B1":{"firmware_interval":["begin","edge"]}})
+            return interval_scope(plan, ex[0])
+        # Remove the inline sample before a later input: foreground reads cannot delay inputs.
+        seq = steps[:4] + steps[5:]
+        s = scope(seq, ["seen"])
+        self.assertEqual(s["later_inputs"], ["level"])
+        self.assertIn("seen 前还会施加 level", interval_notes({"B1":s})[0])
+        clean = scope([self.press, self.gate, level], ["seen"])
+        self.assertFalse(interval_notes({"B1":clean}))
+        interrupted = scope(steps[:3] + [self.sample], ["log"], True)
+        self.assertIsNone(interrupted["endpoint_wait"])
+        self.assertEqual(interrupted["later_inputs"], ["level"])
+        self.assertIn("中断对照", interval_notes({"B1":interrupted})[0])
+        self.assertFalse(scope([self.press, self.gate, level], ["seen"], True)["later_inputs"])
+
+    def test_immediate_serial_snapshot_warns_before_first_input_only(self):
+        snap = dict(id="snap", op="snapshot", channel="serial")
+        for prefix in ([], [self.gate], [dict(id="delay", op="delay", duration_ms=500)]):
+            steps = prefix + [snap, self.press]
+            actions, labels, ex = compile_experiment(self.context, steps, [], continuous=True)
+            spec = execution_spec(self.context, {"steps": steps, "labels": labels}, actions, ex)
+            notes = timing_notes(timeline(actions, labels, spec), ex, spec)
+            self.assertEqual(any("空读会阻断 tap" in n for n in notes), not prefix)
+
+    def test_prior_stimulus_may_consume_gate_but_is_not_forbidden(self):
+        short = dict(id="probe", op="pulse", channel="dial.x", value=.8, restore=0, duration_ms=100)
+        for value in (.8, -.8):
+            held = dict(id="hold", op="set", channel="dial.x", value=value)
+            actions, labels, ex = self.compile([short, held, self.gate], stimulus="hold", evidence=["seen"])
+            notes = timing_notes(timeline(actions, labels), ex)
+            self.assertEqual(any("probe" in n and "hold" in n and "seen" in n for n in notes), value == .8)
+
+    def test_warn_only_when_auxiliary_window_is_required_with_trace(self):
+        probe = self.sample | {"id": "extra", "after": "seen"}
+        for required in (["seen", "extra"], ["log", "extra"], ["seen", "log"], ["extra"]):
+            check = dict(behavior_id="B1", stimulus="tap", evidence=required, comparison="compare")
+            actions, labels, ex = compile_experiment(self.context, [self.press, self.gate, self.sample],
+                                                     [check], [probe], continuous=True)
+            notes = timing_notes(timeline(actions, labels), ex)
+            self.assertEqual(any("局部串口窗口 extra" in n for n in notes), len(required) > 1 and "extra" in required)
+
+    def test_event_roles_use_declared_ids_only_and_do_not_change_mcp(self):
+        steps = [self.press, self.gate, self.sample]
+        actions, labels, ex = self.compile(steps)
+        named = dict(steps=steps, labels=labels, event_roles={"edge":"input_ack"})
+        spec = execution_spec(self.context, named, actions, ex)
+        self.assertEqual(spec["event_roles"], {"edge":"input_ack"})
+        self.assertNotIn("event_roles", str(actions))
+        for invalid in [{"unknown":"sample"}, {"edge":"guess"}]:
+            with self.assertRaisesRegex(ValueError, "event_roles"):
+                execution_spec(self.context, named | {"event_roles": invalid}, actions, ex)
+
+    def test_interval_preflight_surfaces_missing_periodic_events_on_same_clock(self):
+        events = {k: {"clock_prefix": "ms="} for k in ("a", "b", "tick")}
+        events.update(boot={}, other={"clock_prefix": "different="})
+        pair = [{"firmware_interval": ["a", "b"]}]
+        roles = {"a": "transition", "b": "completion"}
+        with self.assertRaisesRegex(ValueError, r"\['tick'\]"):
+            check_interval_roles(events, roles, pair)
+        for kind in ("sample", "unknown"):
+            check_interval_roles(events, roles | {"tick": kind}, pair)
+        check_interval_roles(events, {}, [{"firmware_interval": ["?", "b"]}])
+        check_interval_roles(events, {}, [{}])
+
+    def test_timing_plan_needs_bound_endpoint_after_stimulus_unless_bounded(self):
+        events = {k: {"clock_prefix": "ms="} for k in ("begin", "edge", "tick")}
+        roles = {"begin": "transition", "edge": "completion", "tick": "sample"}
+        behaviors = {"B1": {"firmware_interval": ["begin", "edge"]}}
+        check = dict(behavior_id="B1", stimulus="tap", evidence=["seen", "log"])
+        steps = [self.press, self.gate, self.sample]
+        check_interval_plan(steps, [check], behaviors, events, roles)
+        for seq, item in [(steps, check | {"evidence": ["log"]}),
+                          ([self.gate, self.press, self.sample], check),
+                          ([self.press, self.sample], check | {"evidence": ["log"]})]:
+            with self.assertRaisesRegex(ValueError, "wait_event"):
+                check_interval_plan(seq, [item], behaviors, events, roles)
+            check_interval_plan(seq, [item | {"fixed_window": True}], behaviors, events, roles)
+        with self.assertRaisesRegex(ValueError, "event_roles.*wait_event"):
+            check_interval_plan([self.press], [check], behaviors, events, {})
+        check_interval_plan([self.press], [check], {"B1": {"firmware_interval": ["?", "edge"]}}, events, {})
+        for clock in ({}, {"clock_prefix": "other="}):
+            check_interval_plan([self.press], [check], behaviors, events | {"edge": clock}, {})
 
     def test_named_indices_and_rejections(self):
         steps = [self.press, self.gate, self.sample]

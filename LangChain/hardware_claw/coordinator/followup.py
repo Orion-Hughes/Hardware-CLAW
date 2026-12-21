@@ -1,5 +1,6 @@
 """Host-owned, bounded second look on the same revision, never a new budget."""
 import json
+from ..contracts.simulation_mcp import quota_exhausted
 
 
 def simulation_gaps(report):
@@ -13,6 +14,8 @@ def simulation_gaps(report):
 
 
 def evidence_offer(c, report, state):
+    if quota_exhausted(report.get("simulation_observations", [])):
+        return None
     gaps = simulation_gaps(report)
     auth = c.simulation_authorization()
     version = report["project_version"]

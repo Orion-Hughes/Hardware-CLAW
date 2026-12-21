@@ -1,7 +1,7 @@
 """Compile foreground controls/gates and independent read windows against one revision."""
 import math
 
-from ..contracts.simulation_mcp import InspectSimulationInput
+from ..contracts.simulation_mcp import InspectSimulationInput, MCP_COMBINED_WAIT_MS
 
 
 class BindingErrors(ValueError):
@@ -185,7 +185,22 @@ def compile_experiment(context, steps, checks, observations=None, *, continuous=
 
     if pending:
         raise ValueError(f"observations.after needs an input, delay, wait_event or inline snapshot; during needs a timed input or delay; invalid: {list(pending)}")
-    InspectSimulationInput(expected_version=context["project_version"], actions=actions)
+    try:
+        InspectSimulationInput(expected_version=context["project_version"], actions=actions)
+    except ValueError as exc:
+        # Expanded actions include synthetic restores and split holds. Give the
+        # planner a correction in *its own step IDs*; never reschedule silently.
+        total = sum(a.get("arguments", {}).get(k, 0) for a in actions
+                    for k in ("milliseconds", "timeout_ms", "duration_ms"))
+        excess = total - MCP_COMBINED_WAIT_MS
+        if excess > 0:
+            choices = sorted((s["timeout_ms"], s["id"]) for s in steps
+                             if s["op"] == "wait_event" and s["timeout_ms"] > excess)
+            if choices:
+                edits = " 或 ".join(f"{name}.timeout_ms={ms-excess}" for ms, name in choices[:3])
+                raise ValueError(f"总等待 {total}ms 超限 {excess}ms。保持其他参数不变，任选一个调整："
+                                 f"{edits}。若不足以覆盖实际过程，请拆分实验，不缩短被测刺激。{exc}") from exc
+        raise
     # Inside a control sequence, input timing must be explicit. Preserve sequential
     # startup reads and trailing reads (including retrospective `since` scopes).
     controls = [i for i, a in enumerate(actions) if a["operation"] in {"wokwi_set_control", "wokwi_write_serial"}]
@@ -222,12 +237,68 @@ def compile_experiment(context, steps, checks, observations=None, *, continuous=
     return actions, labels, validate_bindings(checks, compile_check)
 
 
+def check_interval_roles(events, roles, behaviors):
+    """Avoid spending a session on an interval silently broken by unclassified samples."""
+    clocks = set()
+    for behavior in behaviors:
+        pair = behavior.get("firmware_interval")
+        if not pair or "?" in pair:
+            continue
+        prefixes = {events.get(k, {}).get("clock_prefix") for k in pair}
+        if len(prefixes) == 1 and None not in prefixes:
+            clocks.update(prefixes)
+    missing = [k for k, v in events.items() if v.get("clock_prefix") in clocks and k not in roles]
+    if missing and len(missing) + len(roles) <= 32:
+        raise ValueError(f"event_roles 缺少同一时钟的事件 {missing}。按源码补全，尤其是区间内周期输出用 sample；"
+                         "input_ack/transition/completion 是边沿，不确定用 unknown（出现时中断计时）。无需改动步骤。")
+
+
+def check_interval_windows(steps, checks, behaviors, events):
+    """A positive duration test must reach its endpoint, not stop at the onset."""
+    steps_by_id = {step["id"]: (i, step) for i, step in enumerate(steps)}
+    def validate(check):
+        bid = check["behavior_id"]
+        pair = behaviors.get(bid, {}).get("firmware_interval")
+        if not pair or "?" in pair or check.get("fixed_window"):
+            return
+        clocks = {events.get(key, {}).get("clock_prefix") for key in pair}
+        if len(clocks) != 1 or not all(clocks):
+            return
+        start = steps_by_id.get(check.get("stimulus"), (-1, None))[0]
+        if any(i > start and s["op"] == "wait_event" and s["event"] == pair[1]
+               and s["id"] in check["evidence"] for i, s in enumerate(steps)):
+            return
+        raise ValueError(f"{bid}: 测完整 {pair} 时，在刺激后、后续干预前加入 wait_event(event={pair[1]},"
+                         "timeout_ms=足够的宿主等待上限)，把它加入该项 evidence，并用串口读数覆盖起点。"
+                         "只有刻意限时、打断或反例实验才在这条 check 标记 fixed_window=true。")
+    validate_bindings(checks, validate)
+
+
+def check_interval_plan(steps, checks, behaviors, events, roles):
+    """Return missing roles and missing endpoints together, before spending a session."""
+    issues = []
+    try:
+        check_interval_roles(events, roles, (behaviors.get(c["behavior_id"], {}) for c in checks))
+    except ValueError as exc:
+        issues.append(str(exc))
+    try:
+        check_interval_windows(steps, checks, behaviors, events)
+    except BindingErrors as exc:
+        issues.extend(exc.issues)
+    if issues:
+        raise BindingErrors(issues)
+
+
 def execution_spec(context, named, actions, experiments):
     """Host-only scheduling metadata, never passed as MCP arguments."""
     labels = named["labels"]
     steps = {s["id"]: s for s in named["steps"]}
     events = context["capabilities"].get("observability", {}).get("events", {})
     drives = [i for i, a in enumerate(actions) if a["operation"] in {"wokwi_set_control", "wokwi_write_serial"}]
+    roles = named.get("event_roles", {})
+    if roles.keys() - events.keys() or any(v not in {"sample", "input_ack", "transition", "completion", "unknown"}
+                                           for v in roles.values()):
+        raise ValueError(f"event_roles: use declared IDs {list(events)} and sample/input_ack/transition/completion/unknown")
     baseline = {i for ex in experiments if ex["passive"] for i in ex["read_indices"]}
     baseline.update(i for i, label in enumerate(labels) if drives and i < drives[0]
                     and steps.get(label, {}).get("op") == "snapshot")
@@ -241,15 +312,60 @@ def execution_spec(context, named, actions, experiments):
                 raise ValueError(f"{label}: until_event protects the next input; add one or omit until_event")
             guards[str(i)] = step["until_event"]
     return {"version": 2, "labels": labels, "baseline": sorted(baseline) if drives else [],
-            "restores": restores, "guards": guards,
+            "restores": restores, "guards": guards, "event_roles": roles,
             "events": {k: {f: v[f] for f in ("contains", "clock_prefix") if v.get(f)} for k,v in events.items()}}
 
 
-def timing_notes(view, experiments=()):
+def interval_scope(plan, experiment):
+    """Explain which later inputs precede the bound endpoint. Never infer causality."""
+    named = plan.get("named")
+    bid = experiment["behavior_id"]
+    pair = plan.get("behavior_snapshot", {}).get(bid, {}).get("firmware_interval")
+    if not named or not pair or "?" in pair or not experiment["read_indices"]:
+        return None
+    check = next(c for c in named["checks"] if c["behavior_id"] == bid)
+    rows = plan["timeline"]["actions"]
+    anchor = experiment.get("stimulus_index")
+    start = anchor if anchor is not None else -1
+    ends = {s["id"] for s in named["steps"] if s["op"] == "wait_event" and s["event"] == pair[1]}
+    stop = next((i for i in sorted(experiment["read_indices"]) if i > start and rows[i]["step"] in ends), None)
+    # A named press/pulse includes its own release. Do not treat it as a second stimulus.
+    boundary = stop if stop is not None else max(experiment["read_indices"])
+    changes = list(dict.fromkeys(r["step"] for r in rows[start + 1:boundary]
+                   if r["operation"] in {"wokwi_set_control", "wokwi_write_serial"}
+                   and not r.get("repeated_value") and r["step"] != check.get("stimulus")))
+    return {"fixed_window": bool(check.get("fixed_window")), "events": pair,
+            "endpoint_wait": rows[stop]["step"] if stop is not None else None,
+            "later_inputs": changes}
+
+
+def interval_notes(scopes):
+    notes = []
+    for bid, scope in scopes.items():
+        changes = ", ".join(scope["later_inputs"])
+        if scope["fixed_window"]:
+            notes.append(f"{bid}: 限时/中断对照，后续输入：{changes or '无'}。"
+                         "若还要验完整时长，另跑不打断的路径；未到终点不等于固件失败。")
+        elif changes:
+            notes.append(f"{bid}: 等到 {scope['endpoint_wait'] or scope['events'][1]} 前还会施加 {changes}。"
+                         "核对是否会重置、暂停或打断计时；若会，移至终点后或另做中断对照。")
+    return notes
+
+
+def timing_notes(view, experiments=(), spec=None):
     """Surface ambiguous scheduling choices without guessing the intended test."""
     notes = []
     rows = view["actions"]
     captures = {}
+    boot_gate = None
+    first_drive = {}
+    warned = set()
+    if spec:
+        anchors = [k for k,v in spec.get("event_roles", {}).items() if v in {"transition", "completion"}]
+        if anchors and not any(r["operation"] == "wait_serial" for r in rows):
+            notes.append("当前没有状态同步。若检查完整过程或终态，先将终点作为 wait_event 并绑定读数，"
+                         "再截图或施加下一输入；不能用固定延时猜完成。候选事件：" + ", ".join(anchors) +
+                         "。若测试固定长度刺激或明确要中途打断，不必等终点。")
     for row in rows:
         name = row["step"]
         if row["operation"] == "wokwi_take_screenshot" and "after_index" in row:
@@ -268,13 +384,45 @@ def timing_notes(view, experiments=()):
                 notes.append(f"{name} 可能碰到或跨过 {change} 的输入变化；若要先读完，用串行 snapshot 或移到保持区间内。")
         if row.get("repeated_value"):
             notes.append(f"{name} 重发同值，不产生新边沿。")
+        if row["operation"] == "wokwi_set_control":
+            a = row["arguments"]
+            first_drive.setdefault((a["partId"], a["control"], a["value"]), name)
+        if row["operation"] == "wait_serial" and "since_action" in row["arguments"]:
+            drive = rows[row["arguments"]["since_action"]]
+            a = drive["arguments"]
+            if drive["operation"] == "wokwi_set_control":
+                earlier = first_drive[(a["partId"], a["control"], a["value"])]
+                if earlier != drive["step"] and drive["step"] not in warned:
+                    warned.add(drive["step"])
+                    notes.append(f"{earlier} 已施加过与 {drive['step']} 相同的输入，可能先触发 {name} 所等的事件。"
+                                 "恢复输入不等于重置状态。若非必须的多次操作，先独立跑完整路径，短刺激另测；"
+                                 "若确需重复，确认中间已返回可再次触发的状态。")
         if row["operation"] == "wait_serial" and "since_action" not in row["arguments"]:
+            boot_gate = name
             notes.append(f"{name} 在第一次输入前等待；确认启动时无需外部刺激即可发生。")
+        if (row["operation"] == "wokwi_read_serial" and row.get("required_before_input")
+                and boot_gate is None and row["start_wait_ms"][0] == 0):
+            notes.append(f"{name} 启动后立即读串口，空读会阻断 {row['required_before_input']}。"
+                         "启动同步优先用已声明的就绪事件 wait_event；确需基线时用有时长的 observe。")
+        if row["operation"] == "sample_serial" and "since_action" not in row["arguments"] and "after_index" not in row:
+            notes.append(f"{name} 只采窗口内新行，可能错过已打印的启动事件；一次性地标用 wait_event 回看启动历史。")
+        if (row["operation"] == "sample_serial" and row.get("required_before_input")
+                and boot_gate is not None):
+            notes.append(f"{name} 是强制基线，在 {boot_gate} 后若无新行会阻断 {row['required_before_input']}。"
+                         f"只验证启动事件时直接绑定 {boot_gate}，不要额外要求新行；确需周期输出时才保留。")
     for hold in view["holds"]:
         if hold["range_ms"] is None and hold["channel"].endswith(".pressed") and hold["value"] == 1:
             notes.append(f"{hold['step']} 将一直保持按下，set 的 duration_ms 只延时；要松开请用 press 或显式 set=0。")
     for ex in experiments:
         stimulus = ex.get("stimulus_index")
+        bound = [rows[i] for i in ex["read_indices"]]
+        extra = [r["step"] for r in bound if r["operation"] == "sample_serial" and "after_index" in r]
+        if extra and any(r["operation"] == "wait_serial" or
+                         (r["operation"] == "sample_serial" and "since_action" in r["arguments"]
+                          and "after_index" not in r) for r in bound):
+            notes.append(f"{ex['behavior_id']}: 另绑的局部串口窗口 {', '.join(extra)} 必须各有新行。"
+                         "事件后可能静默；若只需事件或全程记录，保留辅助采样但从 evidence 移除它。"
+                         "若确实要核对该窗口的新输出，则保留绑定。")
         if stimulus is None:
             continue
         for index in ex["read_indices"]:
@@ -316,6 +464,12 @@ def timeline(actions, labels, spec=None):
             elapsed["delay"] = minimum - elapsed["inline_sample"]
             elapsed["gate_max"] = maximum - minimum
         rows.append({"step": label, "start_wait_ms": [minimum, maximum], **action})
+        if spec and op == "wait_serial":
+            # Snapshot by value. Later changes close holds but must not change this preview.
+            rows[-1]["held_controls"] = {
+                h["channel"]: {"value": h["value"], "step": h["step"], "from_index": h["from_index"]}
+                for h, _ in active.values()
+            }
         if spec and str(i) in spec["guards"]:
             rows[-1]["until_event"] = spec["guards"][str(i)]
         if op == "wokwi_set_control":

@@ -20,14 +20,17 @@ class NamedStep(StrictModel):
     until_event: StepName | None = Field(None, description="wait_event only: skip the next input if this declared exit event has already followed the trigger.")
     timeout_ms: int | None = Field(None, ge=1, le=90000)
     part_id: str | None = Field(None, min_length=1, max_length=128)
-    since: StepName | None = Field(None, description="observe or wait_event: start at this input; defaults to latest input.")
+    since: StepName | None = Field(None, description="Only an earlier set/press/pulse ID, NEVER a wait/read/event. Omit before first input or to use latest input.")
 
 
 class NamedCheck(StrictModel):
     behavior_id: str = Field(pattern=r"^B[1-9][0-9]*$")
     stimulus: StepName | None = Field(None, description="Causal input ID. Omit only for independent baseline before inputs.")
-    evidence: list[StepName] = Field(min_length=1, max_length=MCP_ACTION_LIMIT)
+    evidence: list[StepName] = Field(min_length=1, max_length=MCP_ACTION_LIMIT,
+        description="ALL listed reads are mandatory. Only wait_event/observe/snapshot IDs. Omit optional probes.")
     comparison: str = Field(min_length=1, max_length=500)
+    fixed_window: bool = Field(False, description="Only for deliberately bounded or interrupted timing probes. "
+        "Otherwise a known firmware_interval needs a wait_event for its end, bound in evidence.")
 
 
 class ScheduledRead(StrictModel):
@@ -43,6 +46,11 @@ class ScheduledRead(StrictModel):
 
 class PrepareExperimentInput(ReviewBatchInput):
     objective: str = Field(min_length=1, max_length=1200)
+    event_roles: dict[StepName, Literal["sample", "input_ack", "transition", "completion", "unknown"]] = Field(
+        default_factory=dict, max_length=32,
+        description="For a measured interval classify all timestamped events sharing its clock, including intervening samples. "
+        "sample=periodic snapshot, input_ack=firmware detects input, transition=state changes, completion=operation finishes. "
+        "unknown breaks continuity; never guess.")
     steps: list[NamedStep] = Field(min_length=1, max_length=MCP_ACTION_LIMIT)
     observations: list[ScheduledRead] = Field(default_factory=list, max_length=MCP_ACTION_LIMIT)
     checks: list[NamedCheck] = Field(min_length=1, max_length=40)

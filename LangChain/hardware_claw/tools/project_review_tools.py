@@ -30,6 +30,8 @@ def make_project_review_tools(workbench, trace):
          "Use the original requirements, not implementation choices or optional discovery hints, as the acceptance standard. "
          "If a BOM or configuration alone decides a constraint, cover its requirement line with a static assessment, not a B ID. "
          "Do not infer runtime silence from a component exclusion. Explicit time- or state-dependent inhibitions are behaviors. "
+         "For firmware duration/threshold claims set firmware_interval=[start_event_id,end_event_id], '?' for an unlogged edge. "
+         "Register observable state/order separately so missing clocks do not hide useful results. "
          "Returns stable B IDs. Resending an identical behavior reuses its ID; later additions never overwrite the original baseline."),
         ("read_review_resources", ResourcesInput, workbench.read_many, False,
          "Batch 1–8 registered source, hardware/API document, report or saved review item requests. "

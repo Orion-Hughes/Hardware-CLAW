@@ -47,7 +47,7 @@ def review_context(coordinator, request):
     try:
         io = planning_context(coordinator, request, enforce_size_limit=False)["io_map"]
         capabilities = {"execution_available": False, "inputs": {
-            k: {f: v[f] for f in ("action", "type", "range", "description") if f in v}
+            k: {f: v[f] for f in ("action", "type", "range", "unit", "default", "diagram_initial", "description") if f in v}
             for k, v in io["inputs"].items()},
             "outputs": {k: {"description": v["description"]} for k, v in io["outputs"].items()},
             "basis": "source_declared_not_live_probed"}
