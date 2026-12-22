@@ -45,8 +45,8 @@ class ReviewBehavior(StrictModel):
     requirement_lines: list[int] = Field(min_length=1, max_length=32)
     precondition: str = Field(min_length=1, max_length=400)
     expected: str = Field(min_length=1, max_length=800, description="One independently falsifiable observable behavior, not an implementation step.")
-    observable: Literal["serial", "logic", "waveform", "visible", "physical"] = Field(
-        description="Choose the required evidence: serial=firmware text, logic=digital GPIO level only (not application logic), waveform=VCD timing, visible=simulated appearance, physical=real hardware only.")
+    observable: Literal["serial", "logic", "waveform", "visible", "physical", "controller"] = Field(
+        description="controller=portable software decision under injected time/inputs only; serial=firmware text, logic=digital GPIO level only, waveform=VCD timing, visible=simulated appearance, physical=real hardware only.")
     firmware_interval: list[str] | None = Field(default=None, min_length=2, max_length=2,
         description="For a duration/threshold measured by firmware: [start_event_id,end_event_id] from observability; "
                     "use '?' for an unlogged edge. Not for state/order, periodic rate, or VCD. Split these claims.")
@@ -54,6 +54,14 @@ class ReviewBehavior(StrictModel):
 
 class BehaviorsInput(ReviewBatchInput):
     behaviors: list[ReviewBehavior] = Field(min_length=1, max_length=REVIEW_MAX_ITEMS)
+
+
+class ControllerTestInput(ReviewBatchInput):
+    behavior_ids: list[str] = Field(min_length=1, max_length=REVIEW_MAX_ITEMS)
+    harness: str = Field(min_length=1, max_length=32768,
+        description="C++11 main including actual project header. hw_check(\"B1\", \"label\", actual, expected) for integer comparisons. Return 0 even on mismatches.")
+    units: list[str] = Field(default_factory=list, max_length=12,
+        description="Extra portable .cpp units only, e.g. src/control.cpp. Empty for header-only.")
 
 
 class ObservationBasis(StrictModel):
@@ -77,8 +85,10 @@ class ReviewItemDraft(StrictModel):
     criterion: str = Field(min_length=1, max_length=800)
     behavior_ids: list[str] = Field(default_factory=list, max_length=REVIEW_MAX_ITEMS)
     observation_basis: ObservationBasis | None = None
+    controller_test_id: str | None = Field(default=None, pattern=r"^C[1-9][0-9]*$",
+        description="For a controller-only runtime verdict use the returned C ID instead of experiment_observation_id.")
     experiment_observation_id: str | None = Field(default=None, pattern=r"^[a-f0-9]{32}$",
-        description="For runtime pass/fail use the observation_id returned by run. Host attaches all preregistered reads for your B IDs; add only source/config citations for diagnosis.")
+        description="Wokwi only: observation_id returned by run. Host attaches preregistered reads for your B IDs. Omit for PC experiments.")
     alternative_check: str | None = Field(default=None, min_length=1, max_length=800,
         description="For runtime repair: counter-explanation or API semantics actually checked, result and cited basis.")
     priority: Literal["required", "advisory"] = "required"
@@ -87,7 +97,7 @@ class ReviewItemDraft(StrictModel):
     reason: str = Field(min_length=1, max_length=1200)
     evidence: list[CitationDraft] = Field(default_factory=list, max_length=72,
         description="Registered refs actually read in this review; host binds hash and delivered ranges. "
-                    "Runtime pass/fail requires a real observation evidence_ref plus requirement_lines or specification.")
+                    "Runtime evidence is bound automatically by controller_test_id (PC) or experiment_observation_id (Wokwi).")
     severity: Literal["none", "blocking", "major", "minor", "suggestion"] = Field(default="none",
         description="Confirmed defect severity, NOT potential risk. For unverified/pass/not_applicable use none or suggestion.")
     next_action: Literal["none", "modify_project", "collect_evidence", "clarify_requirement", "fix_environment"] = "none"

@@ -27,8 +27,11 @@ def render_review(record):
     result = record["result"]
     lines = ["# 工程审查报告", "", f"工程：{record['project_id']} · 版本：{record['project_version']}",
              f"审查已完成；整体结论：{result['overall']}；实际功能：{result['functional_verdict']}。",
-             ("已取得仿真观测；运行结论按各项实际证据与能力范围判断。本阶段未编译或烧录。" if record["execution_performed"] else
-              "未确认启动仿真；本阶段未编译或烧录。静态判断不代表实际行为已验证。"),
+             ("已取得仿真观测。" if record["execution_performed"] else "未确认启动仿真。")
+             + "本阶段未重新编译板端工程或烧录。",
+             *(["PC 控制实验仅覆盖虚拟输入下的应用逻辑，不证明板端时序、外设或画面。",
+                *[f"- [{key}](controller/{key}.json) · {value['status']} · 比较：{value['matches']}"
+                  for key, value in record["controller_tests"].items()]] if record.get("controller_tests") else []),
              *([CI_QUOTA_NOTICE] if quota_exhausted(record.get("simulation_observations", [])) else []),
              "", "## 总体说明", "", record["summary"], "", "## 审查项", ""]
     for bid, b in record.get("behaviors", {}).items():
@@ -40,6 +43,9 @@ def render_review(record):
                   item["criterion"], "",
                   f"- 范围：{item['scope']}；必要性：{item['priority']}；严重程度：{item['severity']}",
                   f"- 事实/观察状态：{item['actual']}", f"- 判断理由：{item['reason']}",
+                  *[f"- {bid} 程序记录的不符（最多六项）："
+                    + "；".join(f"{v['label']}：实测 {v['actual']}，实验预期 {v['expected']}" for v in values)
+                    for bid, values in item.get("controller_mismatches", {}).items()],
                   *(f"- {bid} 固件时差（{' → '.join(bound['events'])}）："
                     + "；".join(f"seq {v['seq'][0]} → {v['seq'][1]}：{v['delta_ms']} ms" for v in bound["measurements"])
                     for bid, bound in item.get("measured_intervals", {}).items()),
@@ -87,9 +93,19 @@ def checked_review(coordinator, ref):
 def check_runtime_evidence(project, record):
     """Shared current evidence validation for handoffs and public status."""
     from ..adapters.wokwi_mcp import read_evidence
+    from .controller_review import read_test
+    tests = record.get("controller_tests", {})
+    for binding in tests.values():
+        test = read_test(project.meta / "reviews" / record["run_id"], binding)
+        if test["project_identity"] != record["project_identity"] or test["matches"] != binding["matches"]:
+            raise WorkflowError("UNPROVEN_REVIEW", "控制实验不属于当前审查版本。")
     observations = {o["observation_id"]: o for o in record.get("simulation_observations", [])}
     for item in record["items"]:
         for citation in item["evidence"]:
+            if citation["kind"] == "controller":
+                binding = tests.get(item.get("controller_test_id"))
+                if not binding or binding["sha256"] != citation["sha256"]:
+                    raise WorkflowError("UNPROVEN_REVIEW", "控制实验引用与登记不一致。")
             if citation["kind"] != "runtime":
                 continue
             binding = citation["observation"]

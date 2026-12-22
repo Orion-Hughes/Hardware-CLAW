@@ -51,6 +51,8 @@ workspace/<project_id>/exports/v<version>/simulation/
 
 工程审查记录在 `workspace/<project_id>/.hwclaw/reviews/<run>/`。先看 `review.md`，中断时检查 `partial-review.md` 或草稿。`simulation/` 下区分实验计划和实际读数；计划通过程序检查不代表功能通过。
 
+对于独立的 C++ 控制模块，Agent3 还可在本机隔离环境中注入输入与虚拟时间。`controller/` 保存实验源码、读数及其版本依据。这项检查不消耗 Wokwi 额度，也不能代替整机验收。依赖及适用范围见 [PC 控制实验指南](docs/guides/CONTROLLER_TESTS.md)。
+
 **费用与权限：** 正式网页和 CLI 默认允许 MCP 仿真及截图视觉输入，可能消耗 Wokwi 额度和模型 tokens。启动前核对本机配置，服务启动后可查看 `/hardware-claw-health`。每任务共享 1000 万 reported tokens 上限；直接构造离线策略默认不执行。见 [观测指南](docs/guides/AGENT3_SIMULATION.md) 和 [实验质量记录](docs/architecture/EXPERIMENT_QUALITY.md)。
 
 点击聊天网页顶部“固件烧录”，选择工程文件夹、串口和目标配置，准备固件后点击“烧录到开发板”即可执行；无需重复勾选声明、弹窗或输入确认文字。打开页面或准备预览不写入硬件，也不调用 LLM。见 [烧录指南](docs/guides/FLASHING.md)。

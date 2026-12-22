@@ -38,6 +38,8 @@ class ProjectReviewWorkbench:
         for ident, item in self.host_items.items():
             self.resources.report_providers["host:" + ident] = lambda item=item: item
         from .review_simulation import ReviewSimulation
+        from .controller_review import ControllerReview
+        self.controller = ControllerReview(self)
         self.simulation = ReviewSimulation(self, simulation_policy)
         self.persist()
 
@@ -97,6 +99,7 @@ class ProjectReviewWorkbench:
                     "next_action": "批读接线、固件引脚配置与必要资料，交接确证问题、阻塞及依据。"}
         return {"project_id": c["project_id"], "project_version": c["project_version"],
             "mode": "engineering_review_not_test_plan", "execution_available": self.simulation.sessions_remaining > 0,
+            "controller": self.controller.capabilities,
             "categories": list(CATEGORIES),
             "source_lines": [{"line": i, "ref": f"requirement:{i}", "text": text}
                              for i, text in enumerate(c["spec_lines"], 1) if text.strip()],
@@ -139,7 +142,8 @@ class ProjectReviewWorkbench:
         return self.overview()
 
     def draft(self):
-        return {"revision": self.revision, "behaviors": self.behaviors.copy(), "items": [
+        return {"revision": self.revision, "controller_tests": self.controller.tests.copy(),
+                "behaviors": self.behaviors.copy(), "items": [
             {k: v[k] for k in ("item_id", "category", "criterion", "verdict", "next_action")}
             | {"ref": "item:" + v["item_id"]} for v in self.items.values()], "host_check_ids": list(self.host_items),
             "evidence_requests": list(self.requests.values()), "submitted": self.record is not None,
@@ -172,6 +176,8 @@ class ProjectReviewWorkbench:
         saved = []
         for row in behaviors:
             row = dict(row, requirement_lines=sorted(set(row["requirement_lines"])))
+            if row["observable"] == "controller" and row.get("firmware_interval"):
+                raise ValueError("控制实验使用注入时间，不填串口 firmware_interval。")
             if row.get("firmware_interval") is not None:
                 events = self.context["capabilities"].get("observability", {}).get("events", {})
                 if set(row["firmware_interval"]) - set(events) - {"?"}:
@@ -257,6 +263,15 @@ class ProjectReviewWorkbench:
                     item["requirement_lines"] = sorted(set(item["requirement_lines"]).union(
                         *(self.behaviors[b]["requirement_lines"] for b in bids)))
                 oid = item.get("experiment_observation_id")
+                cid = item.get("controller_test_id")
+                if item["scope"] == "runtime" and item["verdict"] in {"pass", "fail"} and not cid and any(
+                        self.behaviors[b]["observable"] == "controller" for b in bids):
+                    choices = [k for k, test in self.controller.tests.items()
+                               if all(test["matches"].get(b) == item["verdict"] for b in bids)]
+                    raise ValueError("PC 比较不填 experiment_observation_id。核实后填 controller_test_id，"
+                                     f"本批行为同方向候选：{choices}；无匹配则拆项或 unverified。")
+                if cid and (oid or item["scope"] != "runtime" or item["verdict"] not in {"pass", "fail"}):
+                    raise ValueError("controller_test_id 只用于独立控制逻辑 runtime/pass 或 fail，不与仿真混用。")
                 if oid:
                     if item["scope"] != "runtime" or item["verdict"] not in {"pass", "fail"}:
                         raise ValueError("只有实际运行pass/fail使用experiment_observation_id。其余删除此字段；"
@@ -271,7 +286,7 @@ class ProjectReviewWorkbench:
                     raise ValueError("previous_item_ids只接受上轮概况中的模型A编号；H项由程序对比。")
                 if item["category"] == "runtime_quality" and item["scope"] != "runtime":
                     raise ValueError("runtime_quality只记录实际运行要求；源码推断放firmware_logic/static。")
-                if item["verdict"] in {"pass", "fail", "not_applicable"} and not item["evidence"]:
+                if item["verdict"] in {"pass", "fail", "not_applicable"} and not item["evidence"] and not cid:
                     raise ValueError("明确结论必须附已提供的依据/证据引用；不适用也要说明范围依据。")
                 if item["verdict"] == "fail":
                     if item["severity"] == "none" or item["next_action"] == "none" or not item["recommendation"]:
@@ -285,7 +300,15 @@ class ProjectReviewWorkbench:
                 if item["verdict"] == "unverified" and item["next_action"] == "modify_project":
                     raise ValueError("证据不足不能直接要求修改工程；先补证据或澄清。")
                 item["evidence"] = self._citations(item["evidence"])
-                if item["scope"] == "runtime" and item["verdict"] in {"pass", "fail"}:
+                if cid:
+                    if any(e["kind"] == "runtime" for e in item["evidence"]):
+                        raise ValueError("控制实验不与仿真证据混用。")
+                    self.controller.bind(item, bids)
+                    if item["verdict"] == "fail" and item["next_action"] == "modify_project":
+                        from .project_review_records import localized_runtime_cause
+                        if not localized_runtime_cause(item):
+                            raise ValueError("派发修复须给出 root_cause、alternative_check 和当前源码行范围。")
+                elif item["scope"] == "runtime" and item["verdict"] in {"pass", "fail"}:
                     if not any(e["kind"] == "runtime" for e in item["evidence"]):
                         raise ValueError("运行通过/失败须引用本轮实际采集且已读取的observation资源，不能只用源码或启动确认。")
                     metadata_only = {"simulator_status_only", "screenshot_artifact_not_visual_input",
@@ -335,7 +358,7 @@ class ProjectReviewWorkbench:
                       if item["scope"] == "runtime" and item["priority"] == "required"
                       and item["verdict"] == "unverified" for bid in item.get("behavior_ids", [])}
         pending = {bid: aid for bid, aid in unresolved.items()
-                   if self.behaviors[bid]["observable"] != "physical"
+                   if self.behaviors[bid]["observable"] not in {"physical", "controller"}
                    and "?" not in (self.behaviors[bid].get("firmware_interval") or [])}
         if pending:
             return {"sessions_remaining": remaining, "unverified": pending,
@@ -407,6 +430,12 @@ class ProjectReviewWorkbench:
         for request in self.requests.values():
             if set(request["item_ids"]) - (set(self.items) | set(self.host_items)):
                 errors.append(f"{request['request_id']}引用了已删除的审查项，须修正该请求。")
+        from .controller_review import read_test
+        for binding in self.controller.tests.values():
+            try:
+                read_test(self.folder, binding)
+            except WorkflowError as exc:
+                errors.append(str(exc))
         for item in self.items.values():
             for citation in item["evidence"]:
                 if citation["kind"] == "runtime":
@@ -424,6 +453,13 @@ class ProjectReviewWorkbench:
                       "unverified" if not runtime or coverage["unassessed_behaviors"] or any(i["verdict"] == "unverified" for i in runtime)
                       or not any(i["verdict"] == "pass" for i in runtime) else "pass")
         followup = self._followup()
+        # Portable checks cannot by themselves establish embedded end-to-end behavior.
+        if self.controller.tests and not any(
+                i["verdict"] == "pass" and any(e["kind"] == "runtime" for e in i["evidence"]) for i in runtime):
+            if functional == "pass":
+                functional = "unverified"
+            if overall == "pass":
+                overall = "unverified"
         return {"valid": not errors, "errors": errors, "coverage": coverage, "counts": counts,
                 **({"followup": followup} if followup else {}),
                 "comparison": comparison,
@@ -442,6 +478,7 @@ class ProjectReviewWorkbench:
             "project_version": self.context["project_version"], "project_identity": self.context["project_identity"],
             "execution_performed": self.simulation.execution_performed,
             "simulation_execution_attempted": bool(self.simulation.observations),
+            "controller_tests": copy.deepcopy(self.controller.tests),
             "simulation_observations": [self.simulation._summary(o) for o in self.simulation.observations.values()],
             "image_deliveries": copy.deepcopy(self.simulation.image_deliveries),
             "summary": summary, "result": checked,

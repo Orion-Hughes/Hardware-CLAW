@@ -4,7 +4,7 @@ from langchain_core.tools import StructuredTool
 from pydantic import ValidationError
 from ..coordinator.contracts import StrictModel
 from ..coordinator.store import WorkflowError
-from ..contracts.project_review import (BehaviorsInput, ReviewInspectInput, ReviewItemsInput, ReviewItemIdInput,
+from ..contracts.project_review import (BehaviorsInput, ControllerTestInput, ReviewInspectInput, ReviewItemsInput, ReviewItemIdInput,
                                        EvidenceRequestsInput, SubmitProjectReviewInput)
 from ..contracts.verification_tools import ResourcesInput
 from .verification_tools import plain
@@ -39,10 +39,10 @@ def make_project_review_tools(workbench, trace):
          "Only delivered ranges may be cited; next_read is explicit. No arbitrary filesystem paths. "
          "Skip previously delivered text unless reread=true. Source can support static findings, not observed runtime success."),
         ("save_review_items", ReviewItemsInput, workbench.save_items, True,
-         "Save engineering assessments, not test cases. No eight-item batch restriction; submit all needed items together "
-         "unless the payload exceeds 128KiB. At most 40 saved assessments in the entire review. Host assigns A IDs; "
+         "Save engineering assessments, not test cases. Group by evidence source; save completed PC items before "
+         "unverified external effects. Max 128KiB/batch. At most 40 assessments in the entire review. Host assigns A IDs; "
          "returned A ID replaces one item. Explicit pass/fail/N-A needs citations actually read; "
-         "For runtime pass/fail set experiment_observation_id, behavior_ids and observation_basis "
+         "For runtime pass/fail set experiment_observation_id (or controller_test_id for PC checks), behavior_ids and observation_basis "
          "(trigger, window, comparison); host binds their read refs and requirement lines. "
          "A runtime fail sent to modify_project also needs root_cause, alternative_check and a source line range. "
          "If review_history exists, link current assessments using previous_item_ids; "
@@ -65,15 +65,34 @@ def make_project_review_tools(workbench, trace):
          "project-repair and evidence requests. Successful submission ends this child automatically. "
          "Never call test-plan submission or equate review completion with engineering acceptance."),
     ]
+    if not workbench.static_screening and workbench.controller.capabilities["available"]:
+        definitions.append(("run_controller_test", ControllerTestInput, workbench.controller.run, True,
+            "Isolated PC C++11 test of registered controller B IDs using real project source. "
+            "Include the actual header and call it with virtual time/inputs. Each hw_check(\"B1\", \"label\", actual, expected) "
+            "compares integers or booleans. hw_hold(uint32_t& now, ms, tick) calls tick(now) then every ms through end. "
+            "hw_first(now, limit_ms, tickReturningBool) returns elapsed ms to first true, or -1. "
+            "hw_require(\"B1\", \"setup\", bool) invalidates B1 if setup failed. No asserts, return 0; pass .cpp paths in units. "
+            "Max 8 runs. Use returned controller_test_id with observation_basis; no Wokwi or peripheral claims."))
     trace.business_tool_names = {name for name, *_ in definitions}
     tools = []
     for name, schema, operation, writing, description in definitions:
         def invoke(_name=name, _operation=operation, _writing=writing, **kwargs):
             args = plain(kwargs)
+            conflicts = []
             try:
                 with workbench.lock:
                     workbench.guard(writing=_writing)
                     stamp = (_name, json.dumps(args, ensure_ascii=False, sort_keys=True), workbench.revision)
+                    if _name == "save_review_items" and any(i.get("controller_test_id") for i in args["items"]):
+                        # Changing prose cannot fix a rejected test/behavior/verdict binding.
+                        for item in args["items"]:
+                            cid = item.get("controller_test_id")
+                            bids = sorted(set(item.get("behavior_ids", [])))
+                            matches = workbench.controller.tests.get(cid, {}).get("matches", {})
+                            if cid and (not bids or any(matches.get(b) != item["verdict"] for b in bids)):
+                                conflicts.append((cid, tuple(bids), item["verdict"]))
+                        if conflicts:
+                            stamp = (_name, tuple(sorted(conflicts)), workbench.revision, len(workbench.controller.tests))
                     repetitions[stamp] = repetitions.get(stamp, 0) + 1
                     if repetitions[stamp] > 3:
                         error = WorkflowError("REVIEW_NO_PROGRESS", "相同审查状态下重复相同工具参数超过三次，停止并保留记录。")
@@ -88,6 +107,9 @@ def make_project_review_tools(workbench, trace):
                 result = {"execution_status": "error", "error_code": getattr(exc, "code", "INVALID_REVIEW_INPUT"),
                           "issues": issues, "revision": workbench.revision,
                           "next_action": "按字段清单修正被拒批次，保留已有A编号；不重查未变资料，不改工程。"}
+                if _name == "save_review_items" and conflicts:
+                    result["next_action"] = ("不要换措辞重复提交同一组 C/B/结论。无可靠证据时仅保存 unverified，"
+                                             "删除两个实验 ID；已有记录未改变。查看 check_project_review，完成即可提交。")
             trace.events.append({"kind": "tool", "name": _name, "args": args, "result": result})
             return result
         tool = StructuredTool.from_function(func=invoke, name=name, description=description, args_schema=schema)

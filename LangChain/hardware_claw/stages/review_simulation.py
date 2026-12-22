@@ -425,6 +425,8 @@ class ReviewSimulation:
                 raise ValueError(f"{bid}: use each registered B once per plan; combine its named evidence")
             if bid not in self.bench.behaviors or bid in seen or set(ex["read_indices"]) - read_indices:
                 raise ValueError(f"{bid}: use a registered B ID once, and zero-based read indices from {sorted(read_indices)}.")
+            if self.bench.behaviors[bid]["observable"] == "controller":
+                raise ValueError(f"{bid}: use run_controller_test for controller behaviors, not simulation.")
             anchor = ex.get("stimulus_index")
             if ex.get("passive") and anchor is not None:
                 raise ValueError(f"{bid}: passive baseline cannot have a stimulus_index.")
